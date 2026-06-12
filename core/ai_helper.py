@@ -16,7 +16,31 @@ class AIHelper:
     def parse_episode_numbers(self, filenames: List[str]) -> Set[int]:
         if not filenames:
             return set()
-        return self._regex_extract_episodes(filenames)
+        episodes_regex = self._regex_extract_episodes(filenames)
+        if len(episodes_regex) == len(filenames):
+            return episodes_regex
+        episodes_ai = self._ollama_extract_episodes(filenames)
+        return episodes_ai or episodes_regex
+
+    def _ollama_extract_episodes(self, filenames: List[str]) -> Optional[Set[int]]:
+        prompt = (
+            "You are a file parser. Given these video filenames, extract all distinct episode numbers as a JSON array of integers.\n"
+            "Return ONLY a JSON array, for example: [1, 2, 3, 4]. No explanations.\n\n"
+            "Filenames:\n" + "\n".join(filenames[:50])
+        )
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                res = client.post(
+                    f"{self.host}/api/generate",
+                    json={"model": self.model, "prompt": prompt, "stream": False, "format": "json"}
+                )
+                if res.status_code == 200:
+                    parsed = json.loads(res.json().get("response", ""))
+                    if isinstance(parsed, list):
+                        return {int(x) for x in parsed if str(x).isdigit()}
+        except Exception:
+            pass
+        return None
 
     def _regex_extract_episodes(self, filenames: List[str]) -> Set[int]:
         episodes = set()
