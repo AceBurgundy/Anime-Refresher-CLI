@@ -5,14 +5,49 @@ import logging
 from pathlib import Path
 from dotenv import load_dotenv
 
+from constants import (
+    DEFAULT_MODEL_REPO,
+    DEFAULT_MODEL_FILENAME,
+    DEFAULT_MODEL_URL,
+    MODEL_MIN_SIZE_BYTES,
+    POSTER_FILENAME,
+    POSTER_CSS_SELECTOR,
+    DEFAULT_TARGET_FOLDER_NAME,
+    DEFAULT_AUDIO_PREFERENCE,
+    VALID_AUDIO_PREFERENCES,
+    DEFAULT_SCHEDULE_TIMES,
+    DEFAULT_MIRRORS,
+    VIDEO_EXTENSIONS,
+    FALLBACK_MAX_RETRIES as CONST_FALLBACK_RETRIES,
+    REQUEST_DELAY_SECONDS as CONST_REQUEST_DELAY,
+)
+
 # Base project directory
 PROJECT_DIR = Path(__file__).resolve().parent
 
 # Load .env file
 load_dotenv(PROJECT_DIR / ".env")
 
+# Models directory
+MODELS_DIR = PROJECT_DIR / "models"
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+MODEL_URL = os.getenv("MODEL_URL", DEFAULT_MODEL_URL)
+MODEL_FILENAME = os.getenv("MODEL_FILENAME", DEFAULT_MODEL_FILENAME)
+MODEL_PATH = MODELS_DIR / MODEL_FILENAME
+
 # Target anime unwatched directory
-TARGET_DIR = Path(os.getenv("TARGET_DIR", r"D:\Videos\Anime Unwatched"))
+_raw_target = os.getenv("TARGET_DIR", "").strip()
+if _raw_target:
+    TARGET_DIR = Path(_raw_target)
+else:
+    TARGET_DIR = Path(r"D:\Videos") / DEFAULT_TARGET_FOLDER_NAME
+
+# Audio preference: "sub", "dub", "sub_strict", "dub_strict"
+_raw_audio = os.getenv("AUDIO_PREFERENCE", DEFAULT_AUDIO_PREFERENCE).strip().lower()
+AUDIO_PREFERENCE = _raw_audio if _raw_audio in VALID_AUDIO_PREFERENCES else DEFAULT_AUDIO_PREFERENCE
+
+# Poster configuration
+DOWNLOAD_POSTERS = os.getenv("DOWNLOAD_POSTERS", "true").lower() in ("true", "1", "yes")
 
 # Temp directory defaults to Windows %TEMP%\anime-refresher
 _custom_temp = os.getenv("TEMP_DIR", "").strip()
@@ -21,20 +56,23 @@ if _custom_temp:
 else:
     TEMP_DIR = Path(tempfile.gettempdir()) / "anime-refresher"
 
-# Ensure TEMP_DIR exists
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # Animepahe mirror URLs (failover list)
-_raw_urls = os.getenv("BASE_URLS", "https://animepahe.pw,https://animepahe.ru,https://animepahe.org,https://animepahe.com")
+_raw_urls = os.getenv("BASE_URLS", ",".join(DEFAULT_MIRRORS))
 BASE_URLS = [url.strip().rstrip("/") for url in _raw_urls.split(",") if url.strip()]
 
 # Ollama configuration
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma_2B_basic")
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 
+# Schedule times
+_raw_sched = os.getenv("SCHEDULE_TIMES", ",".join(DEFAULT_SCHEDULE_TIMES))
+SCHEDULE_TIMES = [t.strip() for t in _raw_sched.split(",") if t.strip()]
+
 # Fallback & Retry settings
-FALLBACK_MAX_RETRIES = int(os.getenv("FALLBACK_MAX_RETRIES", "3"))
-REQUEST_DELAY_SECONDS = int(os.getenv("REQUEST_DELAY_SECONDS", "60"))
+FALLBACK_MAX_RETRIES = int(os.getenv("FALLBACK_MAX_RETRIES", str(CONST_FALLBACK_RETRIES)))
+REQUEST_DELAY_SECONDS = int(os.getenv("REQUEST_DELAY_SECONDS", str(CONST_REQUEST_DELAY)))
 HEADLESS = os.getenv("HEADLESS", "true").lower() in ("true", "1", "yes")
 BROWSER_TYPE = os.getenv("BROWSER_TYPE", "firefox").lower()
 
@@ -42,10 +80,7 @@ BROWSER_TYPE = os.getenv("BROWSER_TYPE", "firefox").lower()
 STATE_FILE = PROJECT_DIR / "state.json"
 LOG_FILE = PROJECT_DIR / "anime_refresher.log"
 
-# Supported video extensions
-VIDEO_EXTENSIONS = {".mkv", ".mp4", ".ts", ".avi", ".mov", ".m4v"}
-
-def setup_logging(verbose: bool = False) -> logging.Logger:
+def setup_logging(verbose: bool = False, stream_events: bool = False) -> logging.Logger:
     """Configures rotating/standard file logger and console logger."""
     logger = logging.getLogger("anime_refresher")
     logger.setLevel(logging.DEBUG)
@@ -64,8 +99,10 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
     file_handler.setFormatter(file_formatter)
     logger.addHandler(file_handler)
     
-    # Console handler
-    console_handler = logging.StreamHandler(sys.stdout)
+    # Console stream handler
+    # When stream_events is active, send regular logs to stderr so stdout is pure JSON
+    out_stream = sys.stderr if stream_events else sys.stdout
+    console_handler = logging.StreamHandler(out_stream)
     console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
     console_formatter = logging.Formatter("[%(levelname)s] %(message)s")
     console_handler.setFormatter(console_formatter)
