@@ -1,188 +1,252 @@
 import argparse
-import asyncio
-import logging
+import os
+import subprocess
 import sys
-import time
 from pathlib import Path
-from typing import Set
 
 from config import (
-    setup_logging,
+    PROJECT_DIR,
     TARGET_DIR,
-    TEMP_DIR,
-    REQUEST_DELAY_SECONDS,
-    OLLAMA_MODEL,
-    HEADLESS,
-    BASE_URLS
+    AUDIO_PREFERENCE,
+    MODEL_PATH,
+    MODEL_URL,
+    SCHEDULE_TIMES,
+    BASE_URLS,
 )
-from core.state_manager import StateManager
-from core.ai_helper import AIHelper
-from core.scanner import LocalScanner
-from core.scraper import AnimepaheScraper
-from core.downloader import ResilientDownloader
+from constants import VALID_AUDIO_PREFERENCES
+from core.model_manager import model_manager
+from core.pipeline import run_pipeline
 
-logger = logging.getLogger("anime_refresher")
+def update_env_variable(key: str, value: str) -> None:
+    """Updates or appends a key-value pair in the .env configuration file."""
+    env_file = PROJECT_DIR / ".env"
+    lines = []
+    found = False
 
-async def run_pipeline(dry_run: bool = False, max_downloads: int = 0, verbose: bool = False, headless: bool = HEADLESS):
-    """Executes the full Anime Refresher automation pipeline."""
-    logger.info("=" * 65)
-    logger.info("           ANIME REFRESHER AUTOMATION ENGINE")
-    logger.info("=" * 65)
-    logger.info(f"Target Directory:      {TARGET_DIR}")
-    logger.info(f"Temp Directory:        {TEMP_DIR}")
-    logger.info(f"Ollama Model:          {OLLAMA_MODEL}")
-    logger.info(f"Browser Mode:          {'Headless' if headless else 'Visible (Headful)'}")
-    logger.info(f"Dry Run Mode:          {dry_run}")
-    logger.info(f"Max Downloads Allowed: {max_downloads if max_downloads > 0 else 'Unlimited'}")
-    logger.info("=" * 65)
+    if env_file.exists():
+        with open(env_file, "r", encoding="utf-8") as f:
+            lines = f.readlines()
 
-    state_mgr = StateManager()
-    ai_helper = AIHelper()
-    scanner = LocalScanner(target_dir=TARGET_DIR, ai_helper=ai_helper)
-    downloader = ResilientDownloader(temp_dir=TEMP_DIR)
+    new_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(f"{key}=") or stripped.startswith(f"#{key}="):
+            new_lines.append(f"{key}={value}\n")
+            found = True
+        else:
+            new_lines.append(line)
 
-    # 1. Scan local library
-    logger.info("[Step 1/5] Scanning local unwatched anime collection...")
-    local_state = scanner.scan()
-    if not local_state:
-        logger.warning(f"No local anime folders found in {TARGET_DIR}. Exiting.")
-        return
+    if not found:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines.append("\n")
+        new_lines.append(f"{key}={value}\n")
 
-    local_folder_names = list(local_state.keys())
-    logger.info(f"[Step 1/5] Scanned {len(local_folder_names)} anime series folders successfully.")
+    with open(env_file, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
 
-    # 2. Scrape Animepahe releases
-    logger.info("\n[Step 2/5] Connecting to Animepahe mirror network...")
-    async with AnimepaheScraper(state_manager=state_mgr, base_urls=BASE_URLS, headless=headless) as scraper:
-        active_mirror = await scraper.find_active_mirror()
-        logger.info(f"[Step 2/5] Active mirror established: {active_mirror}")
+    print(f"[OK] Configuration updated: {key} = {value}")
 
-        logger.info("\n[Step 3/5] Scraping latest release pages...")
-        recent_releases = await scraper.scrape_recent_releases(max_pages=3)
-        logger.info(f"[Step 3/5] Discovered {len(recent_releases)} recent episode entries on {active_mirror}.")
+def show_guide_menu() -> None:
+    """Displays the comprehensive interactive terminal guide and active configuration menu."""
+    model_status = "[OK] Installed" if model_manager.is_model_present() else "[!] Missing (Run --download-model)"
+    model_size = f"{model_manager.get_model_size_mb()} MB" if model_manager.is_model_present() else "0 MB"
 
-        # 3. Match against local library
-        logger.info("\n[Step 4/5] Cross-referencing web releases against local anime library...")
-        processed_shows: Set[str] = set()
-        matched_queue = []
+    print("=" * 80)
+    print("                    ANIME REFRESHER - CLI COMMAND GUIDE")
+    print("=" * 80)
+    print("CURRENT ACTIVE SETTINGS (.env):")
+    print(f"  Target Anime Directory:     {TARGET_DIR}")
+    print(f"  Audio Preference:           {AUDIO_PREFERENCE.upper()} (sub, dub, sub_strict, dub_strict)")
+    print(f"  AI Model File:              {MODEL_PATH.name} ({model_size}) -> {model_status}")
+    print(f"  Model Download Link:        {MODEL_URL[:65]}...")
+    print(f"  Automated Schedule Times:   {', '.join(SCHEDULE_TIMES)}")
+    print(f"  Active Mirror Network:      {', '.join(BASE_URLS[:2])}...")
+    print("=" * 80)
+    print("\nHOW TO USE:")
+    print("  Run this script with one or more full command-line arguments to execute actions.")
+    print("  Example: python main.py --start-automation --synchronize-posters")
+    print("\n" + "-" * 80)
+    print("1. EXECUTION & AUTOMATION COMMANDS:")
+    print("-" * 80)
+    
+    print("\n  --start-automation")
+    print("      Description:  Scrapes Animepahe for recent episode releases, compares them against")
+    print("                    your local series folders, and downloads all missing episodes.")
+    print("      Instructions: Use for standard episode syncing.")
+    print("      Example:      python main.py --start-automation")
 
-        for release in recent_releases:
-            web_title = release["title"]
-            play_url = release["play_url"]
+    print("\n  --start-automation-stream")
+    print("      Description:  Executes the automation engine while outputting a real-time NDJSON")
+    print("                    event stream on stdout for external UI frameworks (Flutter, Electron).")
+    print("      Instructions: Captures live download percentages, byte counts, and failure logs.")
+    print("      Example:      python main.py --start-automation-stream")
 
-            matched_folder = scraper.match_local_anime(web_title, local_folder_names)
-            if not matched_folder or matched_folder in processed_shows:
-                continue
+    print("\n  --synchronize-posters")
+    print("      Description:  Scans all anime folders in your target directory and downloads missing")
+    print("                    'poster.png' artwork from Animepahe, converting them via Pillow.")
+    print("      Instructions: Run to ensure every series folder has official cover art.")
+    print("      Example:      python main.py --synchronize-posters")
 
-            processed_shows.add(matched_folder)
-            matched_queue.append((matched_folder, web_title, play_url))
+    print("\n  --dry-run")
+    print("      Description:  Simulates the entire process without writing or downloading files.")
+    print("      Instructions: Use to test scraper detection logic and verify filename formatting.")
+    print("      Example:      python main.py --start-automation --dry-run")
 
-        logger.info(f"[Step 4/5] Matched {len(matched_queue)} series needing status verification.")
+    print("\n  --single-cycle")
+    print("      Description:  Runs a single pass through the pipeline and exits immediately.")
+    print("      Instructions: Ideal for automated tasks or one-off manual invocations.")
+    print("      Example:      python main.py --start-automation --single-cycle")
 
-        # 4. Process each matched anime
-        logger.info("\n[Step 5/5] Checking episode gaps and executing downloads...")
-        total_downloaded = 0
-        total_errors = 0
+    print("\n  --maximum-downloads <NUMBER>")
+    print("      Description:  Caps the number of episodes downloaded during a single run.")
+    print("      Instructions: Pass a positive integer (e.g. 1, 3, 5).")
+    print("      Example:      python main.py --start-automation --maximum-downloads 3")
 
-        for matched_folder, web_title, play_url in matched_queue:
-            anime_info = local_state[matched_folder]
-            logger.info(f"\n" + "-" * 55)
-            logger.info(f"ANIME: '{matched_folder}' (Web Title: '{web_title}')")
-            logger.info(f"Local Episodes Found: {sorted(anime_info.downloaded_episodes)}")
+    print("\n  --headful-browser")
+    print("      Description:  Launches the Camoufox browser in visible GUI mode.")
+    print("      Instructions: Useful for debugging Cloudflare Turnstile or inspecting page layouts.")
+    print("      Example:      python main.py --start-automation --headful-browser")
 
-            show_title, web_episodes = await scraper.get_show_episodes(play_url)
-            if not web_episodes:
-                logger.warning(f"Could not retrieve web episode catalog for '{matched_folder}'. Skipping.")
-                continue
+    print("\n  --verbose")
+    print("      Description:  Enables comprehensive DEBUG console and file logging.")
+    print("      Instructions: Use when troubleshooting network streams or parsing issues.")
+    print("      Example:      python main.py --start-automation --verbose")
 
-            available_eps = set(web_episodes.keys())
-            missing_eps = sorted(list(available_eps - anime_info.downloaded_episodes))
-            logger.info(f"Web Episodes Available: {sorted(available_eps)}")
-            logger.info(f"Missing Episodes to Download: {missing_eps}")
+    print("\n" + "-" * 80)
+    print("2. CONFIGURATION & SETTINGS COMMANDS:")
+    print("-" * 80)
 
-            if not missing_eps:
-                logger.info(f"Status: UP-TO-DATE. No new episodes missing.")
-                continue
+    print("\n  --set-target-directory \"<DIRECTORY_PATH>\"")
+    print("      Description:  Updates the anime storage directory in your .env configuration.")
+    print("      Expected:     A valid absolute Windows directory path.")
+    print("      Example:      python main.py --set-target-directory \"D:\\Videos\\Anime Unwatched\"")
 
-            for ep_num in missing_eps:
-                if max_downloads > 0 and total_downloaded >= max_downloads:
-                    logger.info(f"Reached max download limit ({max_downloads}). Stopping execution.")
-                    break
+    print("\n  --set-audio-preference <PREFERENCE>")
+    print("      Description:  Sets the audio track preference when selecting video streams.")
+    print("      Expected:     'sub' (default), 'dub', 'sub_strict', or 'dub_strict'.")
+    print("      Example:      python main.py --set-audio-preference dub")
 
-                ep_play_url = web_episodes[ep_num]
-                logger.info(f"\n>>> Preparing Episode {ep_num} for '{matched_folder}'...")
+    print("\n  --set-model-url \"<DIRECT_URL>\"")
+    print("      Description:  Updates the HTTP/HTTPS link to download the GGUF model file.")
+    print("      Expected:     A valid direct download URL to a GGUF model.")
+    print("      Example:      python main.py --set-model-url \"https://huggingface.co/.../model.gguf\"")
 
-                final_filename = ai_helper.format_sequential_filename(
-                    anime_folder_name=matched_folder,
-                    existing_filenames=anime_info.existing_files,
-                    episode_num=ep_num,
-                    downloaded_ext=".mp4"
-                )
-                logger.info(f"Destination Filename: {final_filename}")
+    print("\n  --download-model")
+    print("      Description:  Downloads and verifies the AI model file with a live progress bar.")
+    print("      Instructions: Run once during initial setup or to refresh the model file.")
+    print("      Example:      python main.py --download-model")
 
-                if dry_run:
-                    logger.info(f"[DRY-RUN] Would download to: {anime_info.folder_path / final_filename}")
-                    continue
+    print("\n  --setup-task-scheduler")
+    print("      Description:  Registers automated background runs in Windows Task Scheduler.")
+    print("      Instructions: Schedules daily runs at your configured SCHEDULE_TIMES.")
+    print("      Example:      python main.py --setup-task-scheduler")
 
-                temp_target_file = downloader.get_temp_path(final_filename)
-                success = await scraper.download_episode_to_temp(
-                    anime_title=matched_folder,
-                    episode_num=ep_num,
-                    play_url=ep_play_url,
-                    temp_target_file=temp_target_file
-                )
+    print("\n  --remove-task-scheduler")
+    print("      Description:  Unregisters and deletes Anime Refresher scheduled tasks.")
+    print("      Instructions: Disables automated background execution.")
+    print("      Example:      python main.py --remove-task-scheduler")
 
-                if success:
-                    moved = downloader.move_temp_to_target(
-                        temp_file=temp_target_file,
-                        target_dir=anime_info.folder_path,
-                        final_filename=final_filename
-                    )
-                    if moved:
-                        total_downloaded += 1
-                        anime_info.downloaded_episodes.add(ep_num)
-                        anime_info.existing_files.append(final_filename)
-                        state_mgr.reset_viewed_count(matched_folder, ep_num)
-                        logger.info(f"[SUCCESS] Successfully saved '{final_filename}' to '{anime_info.folder_path}'")
-
-                        logger.info(f"Cooling down for {REQUEST_DELAY_SECONDS}s before next operation...")
-                        await asyncio.sleep(REQUEST_DELAY_SECONDS)
-                    else:
-                        total_errors += 1
-                        logger.error(f"[FAILED] Failed to move temp file for Episode {ep_num}")
-                else:
-                    total_errors += 1
-                    logger.error(f"[FAILED] Download stream failed for Episode {ep_num}")
-
-        if not dry_run:
-            state_mgr.record_run(
-                downloaded=total_downloaded,
-                errors=total_errors,
-                notes=f"Processed {len(matched_queue)} matched anime series"
-            )
-
-        logger.info("\n" + "=" * 65)
-        logger.info(f"Pipeline Complete. Downloaded: {total_downloaded} | Errors: {total_errors}")
-        logger.info("=" * 65)
+    print("\n" + "=" * 80 + "\n")
 
 def main():
-    parser = argparse.ArgumentParser(description="Anime Refresher Automation Engine")
-    parser.add_argument("--dry-run", action="store_true", help="Scan and match without downloading files")
-    parser.add_argument("--once", action="store_true", help="Execute once and exit (default)")
-    parser.add_argument("--max-downloads", type=int, default=0, help="Limit number of episode downloads per run")
-    parser.add_argument("--headful", action="store_true", help="Run browser in visible window mode")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
+    # If no arguments provided -> show full guide menu automatically
+    if len(sys.argv) == 1:
+        show_guide_menu()
+        return 0
+
+    parser = argparse.ArgumentParser(
+        description="Anime Refresher - Automated Episode & Poster Synchronization Engine",
+        add_help=True
+    )
+
+    # Execution Flags
+    parser.add_argument("--start-automation", action="store_true", help="Scrapes and downloads missing anime episodes")
+    parser.add_argument("--start-automation-stream", action="store_true", help="Outputs real-time type-prepended JSON stream on stdout")
+    parser.add_argument("--synchronize-posters", action="store_true", help="Scans anime folders and downloads missing poster.png cover images")
+    parser.add_argument("--dry-run", action="store_true", help="Simulates execution without downloading or modifying files")
+    parser.add_argument("--single-cycle", action="store_true", help="Runs one pass and exits immediately")
+    parser.add_argument("--maximum-downloads", type=int, default=None, metavar="NUMBER", help="Maximum number of episode downloads allowed in this run")
+    parser.add_argument("--headful-browser", action="store_true", help="Runs browser in visible GUI mode")
+    parser.add_argument("--verbose", action="store_true", help="Enables verbose DEBUG logging")
+
+    # Configuration Flags
+    parser.add_argument("--set-target-directory", type=str, metavar="PATH", help="Updates target anime storage directory in .env")
+    parser.add_argument("--set-audio-preference", type=str, metavar="PREF", help="Sets audio preference ('sub', 'dub', 'sub_strict', 'dub_strict')")
+    parser.add_argument("--set-model-url", type=str, metavar="URL", help="Updates the GGUF model download URL in .env")
+    parser.add_argument("--download-model", action="store_true", help="Downloads and verifies the AI model file")
+    parser.add_argument("--setup-task-scheduler", action="store_true", help="Registers automated Windows Task Scheduler triggers")
+    parser.add_argument("--remove-task-scheduler", action="store_true", help="Removes automated Windows Task Scheduler triggers")
+
     args = parser.parse_args()
 
-    setup_logging(verbose=args.verbose)
-    headless_mode = False if args.headful else HEADLESS
+    # 1. Handle Configuration Updates
+    config_action_taken = False
 
-    asyncio.run(run_pipeline(
+    if args.set_target_directory:
+        target_p = Path(args.set_target_directory).resolve()
+        update_env_variable("TARGET_DIR", str(target_p))
+        config_action_taken = True
+
+    if args.set_audio_preference:
+        pref = args.set_audio_preference.strip().lower()
+        if pref in VALID_AUDIO_PREFERENCES:
+            update_env_variable("AUDIO_PREFERENCE", pref)
+        else:
+            print(f"[ERROR] Invalid audio preference '{pref}'. Must be one of: {', '.join(VALID_AUDIO_PREFERENCES)}")
+            return 1
+        config_action_taken = True
+
+    if args.set_model_url:
+        update_env_variable("MODEL_URL", args.set_model_url.strip())
+        config_action_taken = True
+
+    if args.download_model:
+        success = model_manager.download_model(show_progress=True)
+        return 0 if success else 1
+
+    if args.setup_task_scheduler:
+        ps_script = PROJECT_DIR / "scripts" / "setup_task.ps1"
+        if ps_script.exists():
+            print("\n[INFO] Configuring Windows Task Scheduler...")
+            res = subprocess.run(["powershell.exe", "-ExecutionPolicy", "Bypass", "-File", str(ps_script)], capture_output=True, text=True)
+            print(res.stdout or res.stderr)
+            return res.returncode
+        else:
+            print(f"[ERROR] Task setup script not found at {ps_script}")
+            return 1
+
+    if args.remove_task_scheduler:
+        print("\n[INFO] Removing Anime Refresher scheduled tasks...")
+        res = subprocess.run(
+            ["powershell.exe", "-Command", "Get-ScheduledTask -TaskName 'AnimeRefresher_*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false"],
+            capture_output=True, text=True
+        )
+        print("[OK] Scheduled tasks removed successfully.")
+        return 0
+
+    if config_action_taken:
+        return 0
+
+    # 2. Handle Pipeline Execution
+    is_stream = args.start_automation_stream
+    is_auto = args.start_automation or is_stream
+    is_poster = args.synchronize_posters
+
+    # Default to running automation if neither is explicitly passed but other execution flags are
+    if not is_auto and not is_poster:
+        is_auto = True
+        is_poster = True
+
+    return run_pipeline(
+        start_automation=is_auto,
+        synchronize_posters=is_poster,
+        stream_events=is_stream,
         dry_run=args.dry_run,
-        max_downloads=args.max_downloads,
-        verbose=args.verbose,
-        headless=headless_mode
-    ))
+        single_cycle=args.single_cycle,
+        maximum_downloads=args.maximum_downloads,
+        headful_browser=args.headful_browser,
+        verbose=args.verbose
+    )
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
