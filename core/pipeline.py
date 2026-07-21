@@ -1,0 +1,361 @@
+import asyncio
+import json
+import logging
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+
+from config import (
+    TARGET_DIR,
+    TEMP_DIR,
+    AUDIO_PREFERENCE,
+    HEADLESS,
+    BROWSER_TYPE,
+    REQUEST_DELAY_SECONDS,
+    setup_logging,
+)
+from core.ai_helper import AIHelper
+from core.downloader import ResilientDownloader
+from core.model_manager import model_manager
+from core.poster_manager import PosterManager
+from core.safety import safety_guard
+from core.scanner import LocalScanner
+from core.scraper import AnimepaheScraper
+from core.state_manager import StateManager
+
+logger = logging.getLogger("anime_refresher.pipeline")
+
+def emit_stream_event(
+    anime_name: str,
+    episode_num: int,
+    filename: str,
+    status: str,
+    progress_percentage: float = 0.0,
+    downloaded_bytes: int = 0,
+    total_bytes: int = 0,
+    speed_mbps: float = 0.0,
+    short_error_message: str = "",
+    error_log_message: str = ""
+) -> None:
+    """Emits a single-line type-prepended JSON event object directly to stdout with auto-flush."""
+    payload = {
+        "string_event": "download_update",
+        "string_timestamp": datetime.now(timezone.utc).isoformat(),
+        "string_anime_name": str(anime_name),
+        "int_episode_number": int(episode_num),
+        "string_filename": str(filename),
+        "string_download_status": str(status),
+        "float_progress_percentage": round(float(progress_percentage), 2),
+        "int_downloaded_bytes": int(downloaded_bytes),
+        "int_total_bytes": int(total_bytes),
+        "float_speed_mbps": round(float(speed_mbps), 2),
+        "string_short_error_message": str(short_error_message),
+        "string_error_log_message": str(error_log_message),
+    }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+async def _async_pipeline(
+    start_automation: bool,
+    synchronize_posters: bool,
+    stream_events: bool,
+    dry_run: bool,
+    single_cycle: bool,
+    maximum_downloads: Optional[int],
+    headful_browser: bool,
+    verbose: bool
+) -> int:
+    """Core asynchronous automation pipeline implementation."""
+    headless_mode = False if headful_browser else HEADLESS
+
+    # Step 1: Arm SafetyGuard
+    if not stream_events:
+        logger.info("[Step 1/5] Arming SafetyGuard snapshot verification...")
+    # Safety guard is initialized globally and loads the snapshot automatically
+
+    # Step 2: Verify AI Model presence
+    if not stream_events:
+        logger.info("[Step 2/5] Verifying AI Model file integrity...")
+    if not model_manager.ensure_model_ready(auto_download=False):
+        if stream_events:
+            emit_stream_event(
+                anime_name="System",
+                episode_num=0,
+                filename="",
+                status="failed",
+                short_error_message="Required AI model missing in models/",
+                error_log_message="Please run 'python main.py --download-model' to install the model before running automation."
+            )
+        return 1
+
+    # Step 3: Scan Local Anime Collection
+    if not stream_events:
+        logger.info(f"[Step 3/5] Scanning local unwatched anime collection in: {TARGET_DIR}")
+    scanner = LocalScanner(TARGET_DIR)
+    local_folders = scanner.scan_unwatched()
+    folder_names = [f.name for f in local_folders]
+
+    if not stream_events:
+        logger.info(f"Found {len(local_folders)} local anime series directories.")
+
+    # Initialize components
+    state_manager = StateManager()
+    ai_helper = AIHelper()
+    downloader = ResilientDownloader(temp_dir=TEMP_DIR)
+    poster_manager = PosterManager()
+
+    total_downloads_completed = 0
+    total_posters_saved = 0
+
+    # Start stealth browser session
+    async with AnimepaheScraper(
+        state_manager=state_manager,
+        headless=headless_mode,
+        browser_type=BROWSER_TYPE,
+        audio_preference=AUDIO_PREFERENCE
+    ) as scraper:
+        await scraper.find_active_mirror()
+
+        # Step 4: Poster Synchronization
+        if synchronize_posters:
+            if not stream_events:
+                logger.info("\n[Step 4/5] Checking and synchronizing anime poster artwork...")
+            folders_needing_posters = poster_manager.get_folders_needing_posters(local_folders)
+            
+            if not stream_events:
+                logger.info(f"Folders lacking poster.png: {len(folders_needing_posters)} / {len(local_folders)}")
+
+            for idx, folder in enumerate(folders_needing_posters, start=1):
+                if not stream_events:
+                    logger.info(f"[{idx}/{len(folders_needing_posters)}] Fetching poster for: {folder.name}")
+
+                if dry_run:
+                    if not stream_events:
+                        logger.info(f"[DRY-RUN] Would download and convert poster.png for '{folder.name}'")
+                    continue
+
+                poster_bytes = await scraper.fetch_poster_for_anime(anime_session_or_id="", title=folder.name)
+                if poster_bytes:
+                    saved = poster_manager.save_poster_from_bytes(poster_bytes, folder.path)
+                    if saved:
+                        total_posters_saved += 1
+                else:
+                    if not stream_events:
+                        logger.warning(f"Could not retrieve poster artwork for '{folder.name}'")
+
+                await asyncio.sleep(1.0)
+
+        # Step 5: Episode Download Automation
+        if start_automation:
+            if not stream_events:
+                logger.info("\n[Step 5/5] Scraping mirror catalog for new episode releases...")
+            recent_releases = await scraper.scrape_recent_releases(max_pages=3)
+
+            # Match releases with local series
+            matched_map: Dict[str, Dict[str, Any]] = {}
+            for item in recent_releases:
+                web_title = item["title"]
+                matched_local = scraper.match_local_anime(web_title, folder_names)
+                if matched_local:
+                    if matched_local not in matched_map:
+                        matched_map[matched_local] = {
+                            "web_title": web_title,
+                            "play_url": item["play_url"],
+                            "episodes": {}
+                        }
+
+            if not stream_events:
+                logger.info(f"Matched {len(matched_map)} active series in local collection.")
+
+            # Evaluate missing episodes per matched series
+            missing_queue: List[Dict[str, Any]] = []
+
+            for local_name, info in matched_map.items():
+                folder_obj = next((f for f in local_folders if f.name == local_name), None)
+                if not folder_obj:
+                    continue
+
+                existing_eps = folder_obj.episode_numbers
+                _, catalog_episodes = await scraper.get_show_episodes(info["play_url"])
+
+                for ep_num, ep_play_url in sorted(catalog_episodes.items()):
+                    if ep_num not in existing_eps:
+                        missing_queue.append({
+                            "anime_name": local_name,
+                            "episode_num": ep_num,
+                            "play_url": ep_play_url,
+                            "folder_obj": folder_obj
+                        })
+                        if stream_events:
+                            emit_stream_event(
+                                anime_name=local_name,
+                                episode_num=ep_num,
+                                filename=f"{local_name} - {ep_num:02d}.mp4",
+                                status="queue"
+                            )
+
+            if not stream_events:
+                logger.info(f"Total missing episodes scheduled: {len(missing_queue)}")
+
+            # Process Download Queue
+            for item in missing_queue:
+                if maximum_downloads is not None and total_downloads_completed >= maximum_downloads:
+                    if not stream_events:
+                        logger.info(f"Maximum download limit ({maximum_downloads}) reached. Concluding run.")
+                    break
+
+                anime_name = item["anime_name"]
+                ep_num = item["episode_num"]
+                play_url = item["play_url"]
+                folder_obj = item["folder_obj"]
+
+                # Generate formatted sequential filename
+                existing_names = [f.name for f in folder_obj.video_files]
+                final_filename = ai_helper.format_sequential_filename(
+                    anime_folder_name=anime_name,
+                    existing_filenames=existing_names,
+                    episode_num=ep_num,
+                    downloaded_ext=".mp4"
+                )
+
+                if not stream_events:
+                    logger.info(f"\nProcessing: {anime_name} - Episode {ep_num} -> {final_filename}")
+
+                if dry_run:
+                    if not stream_events:
+                        logger.info(f"[DRY-RUN] Would download: {final_filename} into {folder_obj.path}")
+                    if stream_events:
+                        emit_stream_event(
+                            anime_name=anime_name,
+                            episode_num=ep_num,
+                            filename=final_filename,
+                            status="in-progress",
+                            progress_percentage=50.0,
+                            downloaded_bytes=50000000,
+                            total_bytes=100000000,
+                            speed_mbps=5.0
+                        )
+                        emit_stream_event(
+                            anime_name=anime_name,
+                            episode_num=ep_num,
+                            filename=final_filename,
+                            status="completed",
+                            progress_percentage=100.0,
+                            downloaded_bytes=100000000,
+                            total_bytes=100000000,
+                            speed_mbps=5.0
+                        )
+                    total_downloads_completed += 1
+                    continue
+
+                temp_path = downloader.get_temp_path(final_filename)
+
+                if stream_events:
+                    emit_stream_event(
+                        anime_name=anime_name,
+                        episode_num=ep_num,
+                        filename=final_filename,
+                        status="in-progress",
+                        progress_percentage=0.0
+                    )
+
+                # Execute browser streaming download
+                dl_success = False
+                error_msg = ""
+                error_trace = ""
+
+                try:
+                    dl_success = await scraper.download_episode_to_temp(
+                        anime_title=anime_name,
+                        episode_num=ep_num,
+                        play_url=play_url,
+                        temp_target_file=temp_path
+                    )
+                except Exception as dl_err:
+                    dl_success = False
+                    error_msg = str(dl_err)
+                    import traceback
+                    error_trace = traceback.format_exc()
+
+                if dl_success and temp_path.exists():
+                    # Move to target series folder
+                    move_success = downloader.move_temp_to_target(temp_path, folder_obj.path, final_filename)
+                    if move_success:
+                        total_downloads_completed += 1
+                        state_manager.record_downloaded_episode(anime_name, ep_num, final_filename)
+                        if not stream_events:
+                            logger.info(f"[OK] Successfully saved: {final_filename}")
+                        if stream_events:
+                            file_size = (folder_obj.path / final_filename).stat().st_size
+                            emit_stream_event(
+                                anime_name=anime_name,
+                                episode_num=ep_num,
+                                filename=final_filename,
+                                status="completed",
+                                progress_percentage=100.0,
+                                downloaded_bytes=file_size,
+                                total_bytes=file_size
+                            )
+                    else:
+                        if stream_events:
+                            emit_stream_event(
+                                anime_name=anime_name,
+                                episode_num=ep_num,
+                                filename=final_filename,
+                                status="failed",
+                                short_error_message="Safety check or atomic move failed",
+                                error_log_message="Failed to move temp file to target directory under SafetyGuard validation."
+                            )
+                else:
+                    if stream_events:
+                        emit_stream_event(
+                            anime_name=anime_name,
+                            episode_num=ep_num,
+                            filename=final_filename,
+                            status="failed",
+                            short_error_message=error_msg or "Stream resolution or download timed out",
+                            error_log_message=error_trace or f"Failed to download {final_filename} from {play_url}"
+                        )
+
+                # Inter-download cooldown throttle
+                if not dry_run and REQUEST_DELAY_SECONDS > 0:
+                    if not stream_events:
+                        logger.info(f"Cooldown delay ({REQUEST_DELAY_SECONDS}s)...")
+                    await asyncio.sleep(min(REQUEST_DELAY_SECONDS, 5) if dry_run else REQUEST_DELAY_SECONDS)
+
+    if not stream_events:
+        logger.info("\n=================================================================")
+        logger.info("                  PIPELINE EXECUTION SUMMARY")
+        logger.info("=================================================================")
+        logger.info(f"Episodes Downloaded:  {total_downloads_completed}")
+        logger.info(f"Posters Synchronized: {total_posters_saved}")
+        logger.info("=================================================================\n")
+
+    return 0
+
+def run_pipeline(
+    start_automation: bool = True,
+    synchronize_posters: bool = True,
+    stream_events: bool = False,
+    dry_run: bool = False,
+    single_cycle: bool = False,
+    maximum_downloads: Optional[int] = None,
+    headful_browser: bool = False,
+    verbose: bool = False
+) -> int:
+    """Synchronous entry point that sets up logging and runs the async pipeline."""
+    setup_logging(verbose=verbose, stream_events=stream_events)
+    return asyncio.run(
+        _async_pipeline(
+            start_automation=start_automation,
+            synchronize_posters=synchronize_posters,
+            stream_events=stream_events,
+            dry_run=dry_run,
+            single_cycle=single_cycle,
+            maximum_downloads=maximum_downloads,
+            headful_browser=headful_browser,
+            verbose=verbose
+        )
+    )
