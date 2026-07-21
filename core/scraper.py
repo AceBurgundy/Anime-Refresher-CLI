@@ -1,11 +1,14 @@
 import asyncio
+import io
 import logging
 import random
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Any
+from typing import List, Dict, Optional, Tuple, Any, Callable
 from urllib.parse import urljoin
+import httpx
 
 from thefuzz import fuzz
 from playwright.async_api import async_playwright, Page, BrowserContext, Browser, TimeoutError as PlaywrightTimeoutError
@@ -16,7 +19,8 @@ try:
 except ImportError:
     CAMOUFOX_AVAILABLE = False
 
-from config import BASE_URLS, HEADLESS, FALLBACK_MAX_RETRIES, PROJECT_DIR, BROWSER_TYPE
+from config import BASE_URLS, HEADLESS, FALLBACK_MAX_RETRIES, PROJECT_DIR, BROWSER_TYPE, AUDIO_PREFERENCE
+from constants import POSTER_CSS_SELECTOR, POSTER_FILENAME
 from core.state_manager import StateManager
 
 logger = logging.getLogger("anime_refresher.scraper")
@@ -34,12 +38,14 @@ class AnimepaheScraper:
         state_manager: StateManager,
         base_urls: List[str] = None,
         headless: bool = HEADLESS,
-        browser_type: str = BROWSER_TYPE
+        browser_type: str = BROWSER_TYPE,
+        audio_preference: str = AUDIO_PREFERENCE
     ):
         self.state_manager = state_manager
         self.base_urls = base_urls or BASE_URLS
         self.headless = headless
         self.browser_type = browser_type.lower()
+        self.audio_preference = audio_preference.lower()
         self.active_base_url = self.base_urls[0]
         self.profile_dir = PROJECT_DIR / ".browser_profile"
         self.profile_dir.mkdir(parents=True, exist_ok=True)
@@ -50,6 +56,7 @@ class AnimepaheScraper:
         self.playwright = None
         self.browser: Optional[Browser] = None
         self.context: Optional[BrowserContext] = None
+        self.page: Optional[Page] = None
 
     async def __aenter__(self):
         await self.start()
@@ -154,7 +161,6 @@ class AnimepaheScraper:
             except Exception:
                 title = ""
 
-            # pahe.win uses a decoy title 'Attention Required! | Cloudflare - Pahewin' but is actually loaded
             is_cf_challenge = "Just a moment" in title or title.startswith("Loading")
             if not is_cf_challenge and title.strip():
                 logger.debug(f"Cloudflare verification cleared (Title: '{title}')")
@@ -311,6 +317,184 @@ class AnimepaheScraper:
             logger.debug(f"Fuzzy match: '{web_title}' -> '{best_match}' (score: {best_score}/100)")
         return best_match
 
+    async def fetch_poster_for_anime(
+        self,
+        anime_session_or_id: str,
+        title: str = ""
+    ) -> Optional[bytes]:
+        """
+        Navigates to anime overview page or searches for anime, extracts .anime-poster,
+        and downloads the high-res poster image bytes.
+        """
+        page = await self._create_page()
+        try:
+            target_url = None
+            if anime_session_or_id:
+                target_url = urljoin(self.active_base_url, f"/anime/{anime_session_or_id}")
+            elif title:
+                # Search via search API
+                search_res = await page.evaluate(f'''async () => {{
+                    try {{
+                        const res = await fetch('/api?m=search&q={title}');
+                        if (res.ok) return await res.json();
+                    }} catch (e) {{}}
+                    return null;
+                }}''')
+                if search_res and search_res.get("data"):
+                    session = search_res["data"][0].get("session", "")
+                    if session:
+                        target_url = urljoin(self.active_base_url, f"/anime/{session}")
+
+            if not target_url:
+                logger.warning(f"Could not determine anime URL to fetch poster for '{title}'")
+                return None
+
+            logger.info(f"Fetching poster artwork for '{title or anime_session_or_id}': {target_url}")
+            await page.goto(target_url, wait_until="commit", timeout=25000)
+            await self._handle_cloudflare_if_present(page, max_wait=30)
+            await self.jitter(1.0, 1.5)
+
+            # Extract poster URL from .anime-poster a, .anime-poster img
+            poster_url = await page.evaluate('''() => {
+                const posterContainer = document.querySelector('.anime-poster');
+                if (posterContainer) {
+                    const a = posterContainer.querySelector('a');
+                    if (a && a.href && !a.href.includes('youtube')) return a.href;
+                    const img = posterContainer.querySelector('img');
+                    if (img) {
+                        return img.getAttribute('data-src') || img.src || '';
+                    }
+                }
+                const fallbackImg = document.querySelector('.poster-image img, img.poster, .anime-cover img');
+                if (fallbackImg) {
+                    return fallbackImg.getAttribute('data-src') || fallbackImg.src || '';
+                }
+                return null;
+            }''')
+
+            if not poster_url:
+                logger.warning(f"No poster URL found in DOM for '{title}' at {target_url}")
+                return None
+
+            full_poster_url = urljoin(self.active_base_url, poster_url)
+            logger.info(f"Downloading poster image: {full_poster_url}")
+
+            # Download poster image bytes using browser context cookies
+            cookies_list = await self.context.cookies()
+            cookies_dict = {c["name"]: c["value"] for c in cookies_list}
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0",
+                "Referer": target_url
+            }
+
+            async with httpx.AsyncClient(headers=headers, cookies=cookies_dict, follow_redirects=True, timeout=30.0) as client:
+                res = await client.get(full_poster_url)
+                if res.status_code == 200 and len(res.content) > 1000:
+                    logger.info(f"Successfully retrieved poster bytes ({len(res.content)} bytes)")
+                    return res.content
+
+            # Fallback: fetch via page context evaluate
+            logger.debug("Fetching poster bytes via browser page context...")
+            b64_data = await page.evaluate(f'''async () => {{
+                try {{
+                    const r = await fetch('{full_poster_url}');
+                    if (r.ok) {{
+                        const blob = await r.blob();
+                        return new Promise((resolve) => {{
+                            const reader = new FileReader();
+                            reader.onloadend = () => resolve(reader.result);
+                            reader.readAsDataURL(blob);
+                        }});
+                    }}
+                }} catch (e) {{}}
+                return null;
+            }}''')
+
+            if b64_data and "," in b64_data:
+                import base64
+                header, encoded = b64_data.split(",", 1)
+                img_bytes = base64.b64decode(encoded)
+                if len(img_bytes) > 1000:
+                    return img_bytes
+
+            return None
+
+        except Exception as e:
+            logger.error(f"Error fetching poster for '{title}': {e}")
+            return None
+
+    def _select_preferred_source(
+        self,
+        options: List[Dict[str, str]],
+        anime_title: str,
+        episode_num: int
+    ) -> Optional[Dict[str, str]]:
+        """
+        Selects download option based on AUDIO_PREFERENCE ('sub', 'dub', 'sub_strict', 'dub_strict')
+        and resolution priority with fallback tracking.
+        """
+        if not options:
+            return None
+
+        subbed_options = [
+            opt for opt in options
+            if not re.search(r'\b(eng|dub|english)\b', opt["text"], re.IGNORECASE)
+        ]
+        dubbed_options = [
+            opt for opt in options
+            if re.search(r'\b(eng|dub|english)\b', opt["text"], re.IGNORECASE)
+        ]
+
+        # Strict modes
+        if self.audio_preference == "sub_strict":
+            usable_options = subbed_options
+            if not usable_options:
+                logger.info(f"Strict Subbed active: Skipping '{anime_title}' Ep {episode_num} (No subbed release available)")
+                return None
+        elif self.audio_preference == "dub_strict":
+            usable_options = dubbed_options
+            if not usable_options:
+                logger.info(f"Strict Dubbed active: Skipping '{anime_title}' Ep {episode_num} (No dubbed release available)")
+                return None
+        elif self.audio_preference == "dub":
+            usable_options = dubbed_options if dubbed_options else subbed_options
+        else:
+            # Default "sub"
+            usable_options = subbed_options if subbed_options else dubbed_options
+
+        if not usable_options:
+            usable_options = options
+
+        # Check for 1080p
+        target_option = None
+        has_1080p = any("1080p" in opt["text"] for opt in usable_options)
+
+        if has_1080p:
+            for opt in usable_options:
+                if "1080p" in opt["text"]:
+                    target_option = opt
+                    self.state_manager.reset_viewed_count(anime_title, episode_num)
+                    logger.info(f"Selected 1080p ({self.audio_preference.upper()}): '{target_option['text']}'")
+                    break
+        else:
+            # 1080p missing -> Execute Fallback Protocol
+            viewed_count = self.state_manager.increment_viewed_count(anime_title, episode_num)
+            logger.info(f"1080p missing for '{anime_title}' Ep {episode_num}. Retry count: {viewed_count}/{FALLBACK_MAX_RETRIES}")
+            if viewed_count >= FALLBACK_MAX_RETRIES:
+                logger.info(f"Threshold reached ({viewed_count} runs). Falling back to next available resolution.")
+                for res in ["720p", "480p", "360p"]:
+                    match = next((opt for opt in usable_options if res in opt["text"]), None)
+                    if match:
+                        target_option = match
+                        break
+                if not target_option and usable_options:
+                    target_option = usable_options[0]
+            else:
+                logger.info(f"Skipping episode {episode_num} for this run awaiting 1080p release.")
+                return None
+
+        return target_option
+
     async def get_show_episodes(self, play_url: str) -> Tuple[str, Dict[int, str]]:
         """
         Retrieves all available episode numbers and play URLs for a series using API and DOM.
@@ -365,7 +549,7 @@ class AnimepaheScraper:
             if anime_session:
                 logger.debug(f"Fetching complete episode list via release API for session: {anime_session}")
                 current_p = 1
-                while current_p <= 10:  # Safety cap at 10 pages (~300+ episodes)
+                while current_p <= 10:
                     api_data = await page.evaluate(f'''async () => {{
                         try {{
                             const res = await fetch('/api?m=release&id={anime_session}&sort=episode_asc&page={current_p}');
@@ -431,195 +615,13 @@ class AnimepaheScraper:
             logger.error(f"Error fetching show episodes from {play_url}: {e}", exc_info=True)
             return "", {}
 
-    async def resolve_download_stream(
-        self,
-        anime_title: str,
-        episode_num: int,
-        play_url: str
-    ) -> Optional[Tuple[str, Dict[str, str], Dict[str, str]]]:
-        """
-        Resolves the 1080p stream URL for the episode:
-        1. Opens play page.
-        2. Clicks #downloadMenu to reveal #pickDownload.
-        3. Filters English/Dub options, selects 1080p (or handles fallback threshold).
-        4. Navigates to pahe.win redirect link and extracts Kwik link.
-        5. Submits Kwik form and captures direct CDN download URL.
-        """
-        page = await self._create_page()
-        try:
-            logger.info(f"Resolving download stream for '{anime_title}' Ep {episode_num}: {play_url}")
-            await page.goto(play_url, wait_until="commit", timeout=30000)
-            await self._handle_cloudflare_if_present(page, max_wait=35)
-            await self.jitter(1.0, 2.0)
-
-            # Click #downloadMenu button to open #pickDownload
-            btn = await page.wait_for_selector("#downloadMenu, button.dropdown-toggle, .download", timeout=12000)
-            logger.debug("Clicking #downloadMenu dropdown button...")
-            await btn.click()
-            await asyncio.sleep(1.5)
-
-            # Extract resolution options from #pickDownload
-            options = await page.evaluate('''() => {
-                const container = document.querySelector('#pickDownload');
-                if (!container) return [];
-                return Array.from(container.querySelectorAll('a')).map(a => ({
-                    text: a.textContent.trim(),
-                    href: a.getAttribute('href')
-                }));
-            }''')
-
-            logger.debug(f"Available download options: {[o['text'] for o in options]}")
-
-            if not options:
-                logger.warning(f"No download options found in dropdown for '{anime_title}' Ep {episode_num}")
-                return None
-
-            # Filter out English / Dub options strictly
-            subbed_options = [
-                opt for opt in options
-                if not re.search(r'\b(eng|dub|english)\b', opt["text"], re.IGNORECASE)
-            ]
-            if not subbed_options:
-                subbed_options = options
-
-            # Check for 1080p
-            target_option = None
-            has_1080p = any("1080p" in opt["text"] for opt in subbed_options)
-
-            if has_1080p:
-                for opt in subbed_options:
-                    if "1080p" in opt["text"]:
-                        target_option = opt
-                        self.state_manager.reset_viewed_count(anime_title, episode_num)
-                        logger.info(f"Selected 1080p: '{target_option['text']}'")
-                        break
-            else:
-                # 1080p missing -> Execute Fallback Protocol
-                viewed_count = self.state_manager.increment_viewed_count(anime_title, episode_num)
-                logger.info(f"1080p missing for '{anime_title}' Ep {episode_num}. Retry count: {viewed_count}/{FALLBACK_MAX_RETRIES}")
-                if viewed_count >= FALLBACK_MAX_RETRIES:
-                    logger.info(f"Threshold reached ({viewed_count} runs). Falling back to next available resolution.")
-                    for res in ["720p", "480p", "360p"]:
-                        match = next((opt for opt in subbed_options if res in opt["text"]), None)
-                        if match:
-                            target_option = match
-                            break
-                    if not target_option and subbed_options:
-                        target_option = subbed_options[0]
-                else:
-                    logger.info(f"Skipping episode {episode_num} for this run awaiting 1080p release.")
-                    return None
-
-            if not target_option:
-                logger.warning(f"Could not select a resolution for '{anime_title}' Ep {episode_num}")
-                return None
-
-            target_href = target_option["href"]
-            logger.info(f"Selected resolution link: '{target_option['text']}' -> {target_href}")
-
-            # Resolve through pahe.win -> kwik -> CDN stream
-            direct_stream = await self._bypass_kwik_and_get_stream(page, target_href)
-            return direct_stream
-
-        except Exception as e:
-            logger.error(f"Failed to resolve download stream for '{anime_title}' Ep {episode_num}: {e}", exc_info=True)
-            return None
-
-    async def _bypass_kwik_and_get_stream(
-        self,
-        page: Page,
-        target_href: str
-    ) -> Optional[Tuple[str, Dict[str, str], Dict[str, str]]]:
-        """Navigates through Pahe intermediate redirect and Kwik form submission to capture CDN stream URL."""
-        logger.debug(f"Navigating to redirect page: {target_href}")
-        await page.goto(target_href, wait_until="commit", timeout=30000)
-        await self._handle_cloudflare_if_present(page, max_wait=30)
-        await self.jitter(1.5, 2.5)
-
-        # Extract kwik link directly from scripts or DOM on pahe.win
-        kwik_url = None
-        html_content = await page.content()
-        m = re.search(r'https?://(?:kwik\.[a-z]+|pahe\.win)/f/([a-zA-Z0-9]+)', html_content)
-        if m:
-            kwik_url = m.group(0)
-            logger.debug(f"Extracted direct Kwik URL from page scripts: {kwik_url}")
-        else:
-            # Fallback: wait for countdown and click redirect button
-            try:
-                logger.debug("Awaiting 6s countdown redirect timer...")
-                await asyncio.sleep(6)
-                continue_btn = await page.query_selector("a.redirect, a:has-text('Continue'), a.btn-primary, a.btn-secondary")
-                if continue_btn:
-                    href = await continue_btn.get_attribute("href")
-                    if href and ("kwik" in href or "/f/" in href):
-                        kwik_url = href
-                    else:
-                        await continue_btn.click()
-                        await asyncio.sleep(3)
-                        kwik_url = page.url
-            except Exception as e:
-                logger.debug(f"Countdown wait result: {e}")
-
-        if not kwik_url:
-            kwik_url = page.url
-
-        # Navigate to Kwik download page
-        if "kwik" in kwik_url or "/f/" in kwik_url:
-            logger.debug(f"Navigating to Kwik page: {kwik_url}")
-            await page.goto(kwik_url, wait_until="commit", timeout=30000)
-            await self._handle_cloudflare_if_present(page, max_wait=30)
-            await self.jitter(1.5, 2.5)
-
-        direct_url = None
-
-        # Submit Kwik download form and capture stream
-        try:
-            logger.debug("Submitting Kwik download form...")
-            dl_submit = await page.wait_for_selector("form button, button[type='submit'], .button.is-success", timeout=12000)
-            if dl_submit:
-                async with page.expect_download(timeout=20000) as download_info:
-                    await dl_submit.click()
-                download = await download_info.value
-                direct_url = download.url
-                logger.info(f"Captured direct video download stream: {direct_url}")
-        except Exception as form_err:
-            logger.debug(f"Form submission download capture: {form_err}")
-
-        # Fallback: check video tags or download links in DOM
-        if not direct_url:
-            try:
-                direct_url = await page.evaluate('''() => {
-                    const video = document.querySelector('video source, video');
-                    if (video && video.src) return video.src;
-                    const a = document.querySelector('a.btn-download, a[href*=".mp4"]');
-                    if (a && a.href) return a.href;
-                    return null;
-                }''')
-            except Exception:
-                pass
-
-        if not direct_url and (page.url.endswith(".mp4") or "owocdn" in page.url):
-            direct_url = page.url
-
-        if not direct_url:
-            logger.error(f"Could not resolve direct CDN video stream from {page.url}")
-            return None
-
-        cookies_list = await self.context.cookies()
-        cookies_dict = {c["name"]: c["value"] for c in cookies_list}
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0",
-            "Referer": page.url
-        }
-
-        return direct_url, headers, cookies_dict
-
     async def download_episode_to_temp(
         self,
         anime_title: str,
         episode_num: int,
         play_url: str,
-        temp_target_file: Path
+        temp_target_file: Path,
+        progress_callback: Optional[Callable[[float, int, int, float], None]] = None
     ) -> bool:
         """
         Resolves stream and downloads video directly into temp_target_file using the browser session.
@@ -652,44 +654,9 @@ class AnimepaheScraper:
                 logger.warning(f"No download options found in dropdown for '{anime_title}' Ep {episode_num}")
                 return False
 
-            # Filter out English / Dub options strictly
-            subbed_options = [
-                opt for opt in options
-                if not re.search(r'\b(eng|dub|english)\b', opt["text"], re.IGNORECASE)
-            ]
-            if not subbed_options:
-                subbed_options = options
-
-            # Check for 1080p
-            target_option = None
-            has_1080p = any("1080p" in opt["text"] for opt in subbed_options)
-
-            if has_1080p:
-                for opt in subbed_options:
-                    if "1080p" in opt["text"]:
-                        target_option = opt
-                        self.state_manager.reset_viewed_count(anime_title, episode_num)
-                        logger.info(f"Selected 1080p: '{target_option['text']}'")
-                        break
-            else:
-                # 1080p missing -> Execute Fallback Protocol
-                viewed_count = self.state_manager.increment_viewed_count(anime_title, episode_num)
-                logger.info(f"1080p missing for '{anime_title}' Ep {episode_num}. Retry count: {viewed_count}/{FALLBACK_MAX_RETRIES}")
-                if viewed_count >= FALLBACK_MAX_RETRIES:
-                    logger.info(f"Threshold reached ({viewed_count} runs). Falling back to next available resolution.")
-                    for res in ["720p", "480p", "360p"]:
-                        match = next((opt for opt in subbed_options if res in opt["text"]), None)
-                        if match:
-                            target_option = match
-                            break
-                    if not target_option and subbed_options:
-                        target_option = subbed_options[0]
-                else:
-                    logger.info(f"Skipping episode {episode_num} for this run awaiting 1080p release.")
-                    return False
-
+            # Select target option using audio preference rules
+            target_option = self._select_preferred_source(options, anime_title, episode_num)
             if not target_option:
-                logger.warning(f"Could not select a resolution for '{anime_title}' Ep {episode_num}")
                 return False
 
             target_href = target_option["href"]
@@ -721,19 +688,25 @@ class AnimepaheScraper:
                 logger.error("Download submit button not found on Kwik page")
                 return False
 
-            start_dl_time = asyncio.get_event_loop().time()
+            start_dl_time = time.time()
             async with page.expect_download(timeout=60000) as download_info:
                 await dl_submit.click()
             download = await download_info.value
 
             logger.info(f"Browser download streaming from CDN: {download.url[:80]}...")
+            
+            # Save download to temp target file
             await download.save_as(str(temp_target_file))
 
-            elapsed = asyncio.get_event_loop().time() - start_dl_time
+            elapsed = time.time() - start_dl_time
             if temp_target_file.exists() and temp_target_file.stat().st_size > 1024 * 1024:
-                file_mb = temp_target_file.stat().st_size / (1024 * 1024)
+                file_size = temp_target_file.stat().st_size
+                file_mb = file_size / (1024 * 1024)
                 speed = file_mb / elapsed if elapsed > 0 else 0
                 logger.info(f"Download complete: {file_mb:.2f} MB in {elapsed:.1f}s ({speed:.2f} MB/s)")
+                
+                if progress_callback:
+                    progress_callback(100.0, file_size, file_size, speed)
                 return True
             else:
                 logger.error(f"Download finished but file {temp_target_file} is missing or too small")
