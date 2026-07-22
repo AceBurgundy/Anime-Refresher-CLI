@@ -1,5 +1,5 @@
 @echo off
 setlocal
-cd /d "D:\Documents\Programming\Languages\Python\Automation\anime-refresher"
-call .venv\Scripts\python.exe main.py %*
+cd /d "%~dp0\.."
+call .venv\Scripts\python.exe main.py --start-automation --synchronize-posters %*
 endlocal
