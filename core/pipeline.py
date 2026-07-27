@@ -14,6 +14,8 @@ from config import (
     HEADLESS,
     BROWSER_TYPE,
     REQUEST_DELAY_SECONDS,
+    MODELS_DIR,
+    MODEL_PATH,
     setup_logging,
 )
 from core.ai_helper import AIHelper
@@ -75,17 +77,21 @@ async def _async_pipeline(
         logger.info("[Step 1/5] Arming SafetyGuard snapshot verification...")
     # Safety guard is initialized globally and loads the snapshot automatically
 
-    # Step 2: Verify AI Model presence
+    # Step 2: Verify models/ directory and AI Model presence
     if not stream_events:
-        logger.info("[Step 2/5] Verifying AI Model file integrity...")
-    if not model_manager.ensure_model_ready(auto_download=False):
+        logger.info("[Step 2/5] Verifying models/ directory and AI model file integrity...")
+    if not MODELS_DIR.exists() or not model_manager.is_model_present():
+        logger.error("Automation halted: models/ directory or required AI model file does not exist.")
+        print("\n[ERROR] Automation halted: models/ directory or required AI model file does not exist!")
+        print(f"Target location: {MODEL_PATH}")
+        print("Please run 'python main.py --download-model' to install the required model before running automation.\n")
         if stream_events:
             emit_stream_event(
                 anime_name="System",
                 episode_num=0,
                 filename="",
                 status="failed",
-                short_error_message="Required AI model missing in models/",
+                short_error_message="models/ directory or required AI model file does not exist",
                 error_log_message="Please run 'python main.py --download-model' to install the model before running automation."
             )
         return 1

@@ -23,14 +23,13 @@ class ModelManager:
         self.model_url = model_url
         self.min_size = min_size
         self.models_dir = model_path.parent
-        self.models_dir.mkdir(parents=True, exist_ok=True)
 
     def is_model_present(self) -> bool:
-        """Checks if the model file is downloaded and satisfies the minimum size requirement."""
-        if self.model_path.exists():
-            size = self.model_path.stat().st_size
-            return size >= self.min_size
-        return False
+        """Checks if the models directory and model file exist and satisfy size requirement."""
+        if not self.models_dir.exists() or not self.model_path.exists():
+            return False
+        size = self.model_path.stat().st_size
+        return size >= self.min_size
 
     def get_model_size_mb(self) -> float:
         """Returns the model file size in Megabytes."""
@@ -41,6 +40,7 @@ class ModelManager:
     def download_model(self, url: Optional[str] = None, show_progress: bool = True) -> bool:
         """Downloads the required model file with interactive progress tracking."""
         download_url = url or self.model_url
+        self.models_dir.mkdir(parents=True, exist_ok=True)
         temp_file = self.model_path.with_suffix(".tmp")
 
         logger.info(f"Connecting to model repository: {download_url}")

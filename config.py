@@ -30,7 +30,6 @@ load_dotenv(PROJECT_DIR / ".env")
 
 # Models directory
 MODELS_DIR = PROJECT_DIR / "models"
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_URL = os.getenv("MODEL_URL", DEFAULT_MODEL_URL)
 MODEL_FILENAME = os.getenv("MODEL_FILENAME", DEFAULT_MODEL_FILENAME)
 MODEL_PATH = MODELS_DIR / MODEL_FILENAME

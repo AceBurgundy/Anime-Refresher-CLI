@@ -7,4 +7,5 @@ debug_screenshots/
 state.json
 anime_refresher.log
 .env
-
+models/*
+!models/.gitkeep
