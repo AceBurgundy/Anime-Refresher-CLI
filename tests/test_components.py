@@ -1,12 +1,17 @@
+import io
 import unittest
 import tempfile
 import shutil
 from pathlib import Path
+from PIL import Image
+
 from core.state_manager import StateManager
 from core.ai_helper import AIHelper
-from core.scanner import LocalScanner
+from core.scanner import LocalScanner, AnimeFolder
 from core.downloader import ResilientDownloader
 from core.scraper import AnimepaheScraper
+from core.poster_manager import PosterManager
+from core.model_manager import ModelManager
 
 class TestAnimeRefresherComponents(unittest.TestCase):
     def setUp(self):
@@ -91,6 +96,61 @@ class TestAnimeRefresherComponents(unittest.TestCase):
 
         match3 = scraper.match_local_anime("Classroom of the Elite 3rd Season", local_folders)
         self.assertEqual(match3, "Classroom of the Elite Season 3")
+
+    def test_poster_manager_png_conversion(self):
+        pm = PosterManager()
+        anime_folder = self.test_dir / "Solo Leveling"
+        anime_folder.mkdir(parents=True, exist_ok=True)
+
+        self.assertFalse(pm.has_poster(anime_folder))
+
+        # Create a synthetic test image in memory
+        img = Image.new("RGB", (200, 300), color=(73, 109, 137))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        raw_bytes = buf.getvalue()
+
+        # Save and verify conversion to PNG
+        saved = pm.save_poster_from_bytes(raw_bytes, anime_folder)
+        self.assertTrue(saved)
+        self.assertTrue(pm.has_poster(anime_folder))
+        
+        poster_file = anime_folder / "poster.png"
+        self.assertTrue(poster_file.exists())
+        
+        # Verify saved format is true PNG
+        with Image.open(poster_file) as opened_img:
+            self.assertEqual(opened_img.format, "PNG")
+
+    def test_audio_preference_selection(self):
+        sm = StateManager(state_file=self.state_file)
+        
+        sample_options = [
+            {"text": "1080p (English)", "href": "http://example.com/1080p-eng"},
+            {"text": "720p (English)", "href": "http://example.com/720p-eng"},
+            {"text": "1080p (Subbed)", "href": "http://example.com/1080p-sub"},
+            {"text": "720p (Subbed)", "href": "http://example.com/720p-sub"}
+        ]
+
+        # 1. Test SUB preference (default)
+        scraper_sub = AnimepaheScraper(state_manager=sm, audio_preference="sub")
+        opt_sub = scraper_sub._select_preferred_source(sample_options, "Test Series", 1)
+        self.assertIsNotNone(opt_sub)
+        self.assertEqual(opt_sub["href"], "http://example.com/1080p-sub")
+
+        # 2. Test DUB preference
+        scraper_dub = AnimepaheScraper(state_manager=sm, audio_preference="dub")
+        opt_dub = scraper_dub._select_preferred_source(sample_options, "Test Series", 1)
+        self.assertIsNotNone(opt_dub)
+        self.assertEqual(opt_dub["href"], "http://example.com/1080p-eng")
+
+        # 3. Test STRICT SUB preference
+        dub_only_options = [{"text": "1080p (English)", "href": "http://example.com/1080p-eng"}]
+        opt_strict_sub = scraper_sub._select_preferred_source(dub_only_options, "Test Series", 2)
+        # In strict sub mode, dub-only options return None
+        scraper_strict_sub = AnimepaheScraper(state_manager=sm, audio_preference="sub_strict")
+        opt_strict = scraper_strict_sub._select_preferred_source(dub_only_options, "Test Series", 2)
+        self.assertIsNone(opt_strict)
 
     def test_downloader_temp_cleanup(self):
         dl = ResilientDownloader(temp_dir=self.temp_download_dir)
