@@ -14,43 +14,58 @@ class AnimeLocalState:
     existing_files: List[str]
     downloaded_episodes: Set[int]
 
+@dataclass
+class AnimeFolder:
+    name: str
+    path: Path
+    video_files: List[Path]
+    episode_numbers: Set[int]
+
 class LocalScanner:
     def __init__(self, target_dir: Path = TARGET_DIR, ai_helper: AIHelper = None):
         self.target_dir = target_dir
         self.ai_helper = ai_helper or AIHelper()
 
-    def scan(self) -> Dict[str, AnimeLocalState]:
-        """Scans the unwatched anime target directory and returns mapping of folder name to state."""
+    def scan_unwatched(self) -> List[AnimeFolder]:
+        """Scans the target directory and returns list of AnimeFolder instances."""
         if not self.target_dir.exists():
             logger.error(f"Target directory {self.target_dir} does not exist!")
-            return {}
+            return []
 
-        results: Dict[str, AnimeLocalState] = {}
+        folders: List[AnimeFolder] = []
         for entry in self.target_dir.iterdir():
             if not entry.is_dir():
                 continue
             
-            # Skip hidden or system folders
             if entry.name.startswith(".") or entry.name.lower() in ("temp", "$recycle.bin"):
                 continue
 
-            # Gather video files
             video_files = [
-                f.name for f in entry.iterdir()
+                f for f in entry.iterdir()
                 if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS
             ]
+            file_names = [f.name for f in video_files]
+            episodes = self.ai_helper.parse_episode_numbers(file_names)
 
-            # Parse episode numbers
-            episodes = self.ai_helper.parse_episode_numbers(video_files)
-            
-            state = AnimeLocalState(
-                folder_name=entry.name,
-                folder_path=entry,
-                existing_files=video_files,
-                downloaded_episodes=episodes
+            folders.append(AnimeFolder(
+                name=entry.name,
+                path=entry,
+                video_files=video_files,
+                episode_numbers=episodes
+            ))
+
+        logger.info(f"Scanned {len(folders)} local anime directories in {self.target_dir}")
+        return folders
+
+    def scan(self) -> Dict[str, AnimeLocalState]:
+        """Scans the unwatched anime target directory and returns mapping of folder name to state."""
+        unwatched = self.scan_unwatched()
+        results: Dict[str, AnimeLocalState] = {}
+        for f in unwatched:
+            results[f.name] = AnimeLocalState(
+                folder_name=f.name,
+                folder_path=f.path,
+                existing_files=[vf.name for vf in f.video_files],
+                downloaded_episodes=f.episode_numbers
             )
-            results[entry.name] = state
-            logger.debug(f"Scanned '{entry.name}': {len(video_files)} files, episodes found: {sorted(episodes)}")
-
-        logger.info(f"Scanned {len(results)} local anime directories in {self.target_dir}")
         return results
