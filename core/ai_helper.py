@@ -34,14 +34,14 @@ class AIHelper:
         return episodes_regex
 
     def _ollama_extract_episodes(self, filenames: List[str]) -> Optional[Set[int]]:
-        """Queries local Ollama to parse episode numbers from filenames."""
+        """Queries local AI/Ollama to parse episode numbers from filenames if available."""
         prompt = (
             "You are a file parser. Given these video filenames, extract all distinct episode numbers as a JSON array of integers.\n"
             "Return ONLY a JSON array, for example: [1, 2, 3, 4]. No explanations.\n\n"
             "Filenames:\n" + "\n".join(filenames[:50])
         )
         try:
-            with httpx.Client(timeout=8.0) as client:
+            with httpx.Client(timeout=1.0) as client:
                 res = client.post(
                     f"{self.host}/api/generate",
                     json={
@@ -58,12 +58,11 @@ class AIHelper:
                     if isinstance(parsed, list):
                         return {int(x) for x in parsed if isinstance(x, (int, float, str)) and str(x).isdigit()}
                     elif isinstance(parsed, dict):
-                        # Some models return {"episodes": [1, 2]} or {"result": [1, 2]}
                         for val in parsed.values():
                             if isinstance(val, list):
                                 return {int(x) for x in val if str(x).isdigit()}
         except Exception as e:
-            logger.debug(f"Ollama request failed or timed out: {e}")
+            logger.debug(f"AI episode extraction unavailable or timed out: {e}")
         return None
 
     def _regex_extract_episodes(self, filenames: List[str]) -> Set[int]:
@@ -113,35 +112,59 @@ class AIHelper:
     ) -> str:
         """Generates a sequential filename matching the existing naming pattern in the folder."""
         if existing_filenames:
-            # Try Ollama prompt first
+            # 1. Primary: Fast deterministic pattern matching against existing files
+            sample = existing_filenames[0]
+            ext = downloaded_ext if downloaded_ext else Path(sample).suffix
+            stem = Path(sample).stem
+
+            # Match Season/Episode format (e.g. S01E05, S1E05, 1x05)
+            m_season = re.search(r'^(.*?)(S(\d+)E|(?:\b(\d+))x)(\d{1,4})(.*)$', stem, re.IGNORECASE)
+            if m_season:
+                prefix = m_season.group(1)
+                season_prefix = m_season.group(2)
+                sample_digits = len(m_season.group(5))
+                suffix_extra = m_season.group(6).rstrip()
+                formatted_ep = f"{episode_num:0{max(sample_digits, 2)}d}"
+                # If season prefix was S01E, rebuild with same season
+                s_match = re.match(r'^(S\d+E|(?:\d+)x)', season_prefix, re.IGNORECASE)
+                if s_match:
+                    return f"{prefix}{s_match.group(1)}{formatted_ep}{suffix_extra}{ext}"
+
+            # Match Episode / EP / E explicit tag (e.g. "Show - Episode 01", "Show EP01")
+            m_ep_tag = re.search(r'^(.*?)(?:\s+-\s+|\s+)(Episode|EP|E)\s*(\d{1,4})(.*)$', stem, re.IGNORECASE)
+            if m_ep_tag:
+                prefix = m_ep_tag.group(1).strip()
+                tag = m_ep_tag.group(2)
+                sample_digits = len(m_ep_tag.group(3))
+                suffix_extra = m_ep_tag.group(4).rstrip()
+                formatted_ep = f"{episode_num:0{max(sample_digits, 2)}d}"
+                sep = " - " if " - " in stem else " "
+                return f"{prefix}{sep}{tag} {formatted_ep}{suffix_extra}{ext}"
+
+            # Match standard hyphen pattern: "{prefix} - {ep}{suffix}"
+            m_hyphen = re.search(r'^(.*?)\s*-\s*(\d{1,4})(.*)$', stem)
+            if m_hyphen:
+                prefix = m_hyphen.group(1).strip()
+                sample_digits = len(m_hyphen.group(2))
+                suffix_extra = m_hyphen.group(3).rstrip()
+                formatted_ep = f"{episode_num:0{max(sample_digits, 2)}d}"
+                return f"{prefix} - {formatted_ep}{suffix_extra}{ext}"
+
+            # Match spaced pattern without hyphen: "{prefix} {ep}{suffix}"
+            m_space = re.search(r'^(.*?)\s+(\d{1,4})(.*)$', stem)
+            if m_space:
+                prefix = m_space.group(1).strip()
+                sample_digits = len(m_space.group(2))
+                suffix_extra = m_space.group(3).rstrip()
+                formatted_ep = f"{episode_num:0{max(sample_digits, 2)}d}"
+                return f"{prefix} {formatted_ep}{suffix_extra}{ext}"
+
+            # 2. Secondary: Fallback to AI helper if available
             suggested = self._ollama_format_name(existing_filenames, episode_num, downloaded_ext)
             if suggested:
                 if downloaded_ext:
                     suggested = Path(suggested).with_suffix(downloaded_ext).name
                 return suggested
-
-            # Deterministic Pattern Match Fallback
-            # Check pattern of first existing video file
-            sample = existing_filenames[0]
-            ext = downloaded_ext if downloaded_ext else Path(sample).suffix
-            
-            # Match pattern: "{prefix} - {ep}{suffix}" (greedy prefix to catch the last ' - <digits>')
-            m = re.search(r'^(.*?)\s*-\s*(\d{1,4})(.*)$', Path(sample).stem)
-            if m:
-                prefix = m.group(1).strip()
-                sample_digits = len(m.group(2))
-                suffix_extra = m.group(3).rstrip()
-                formatted_ep = f"{episode_num:0{max(sample_digits, 2)}d}"
-                return f"{prefix} - {formatted_ep}{suffix_extra}{ext}"
-
-            # Fallback pattern without hyphen: "{prefix} {ep}{suffix}"
-            m = re.search(r'^(.*?)\s+(\d{1,4})(.*)$', Path(sample).stem)
-            if m:
-                prefix = m.group(1).strip()
-                sample_digits = len(m.group(2))
-                suffix_extra = m.group(3).rstrip()
-                formatted_ep = f"{episode_num:0{max(sample_digits, 2)}d}"
-                return f"{prefix} {formatted_ep}{suffix_extra}{ext}"
 
         # Default standard format
         return f"{anime_folder_name} - {episode_num:02d}{downloaded_ext}"
@@ -154,7 +177,7 @@ class AIHelper:
             f"Output ONLY the filename (including the extension '{ext}'), with NO surrounding text or quotes."
         )
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=1.0) as client:
                 res = client.post(
                     f"{self.host}/api/generate",
                     json={
@@ -169,5 +192,6 @@ class AIHelper:
                     if name and not "\n" in name and str(episode_num) in name:
                         return name
         except Exception as e:
-            logger.debug(f"Ollama filename format failed: {e}")
+            logger.debug(f"AI filename format unavailable or timed out: {e}")
         return None
+
