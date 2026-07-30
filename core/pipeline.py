@@ -339,6 +339,12 @@ async def _async_pipeline(
         logger.info(f"Posters Synchronized: {total_posters_saved}")
         logger.info("=================================================================\n")
 
+    state_manager.record_run(
+        downloaded=total_downloads_completed,
+        errors=0,
+        notes=f"Posters: {total_posters_saved}"
+    )
+
     return 0
 
 def run_pipeline(

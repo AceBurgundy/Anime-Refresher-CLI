@@ -54,6 +54,34 @@ class StateManager:
                 del self.data["fallback_retries"][anime_title][str(episode_num)]
                 self.save()
 
+    def record_downloaded_episode(self, anime_title: str, episode_num: int, filename: str) -> None:
+        """Records a completed episode download in the state history."""
+        if "downloaded_episodes" not in self.data:
+            self.data["downloaded_episodes"] = {}
+        if anime_title not in self.data["downloaded_episodes"]:
+            self.data["downloaded_episodes"][anime_title] = []
+
+        entry = {
+            "episode": episode_num,
+            "filename": filename,
+            "timestamp": datetime.now().isoformat()
+        }
+        # Avoid duplicate entries
+        if not any(e.get("episode") == episode_num for e in self.data["downloaded_episodes"][anime_title]):
+            self.data["downloaded_episodes"][anime_title].append(entry)
+            self.save()
+            logger.debug(f"Recorded downloaded episode for '{anime_title}': Ep {episode_num} ({filename})")
+
+    def is_episode_downloaded(self, anime_title: str, episode_num: int) -> bool:
+        """Checks if an episode has been recorded as downloaded in state."""
+        downloads = self.data.get("downloaded_episodes", {}).get(anime_title, [])
+        return any(e.get("episode") == episode_num for e in downloads)
+
+    def get_downloaded_episodes(self, anime_title: str) -> List[int]:
+        """Returns a list of all downloaded episode numbers recorded in state for a series."""
+        downloads = self.data.get("downloaded_episodes", {}).get(anime_title, [])
+        return [e["episode"] for e in downloads if "episode" in e]
+
     def record_run(self, downloaded: int, errors: int, notes: str = "") -> None:
         if "history" not in self.data:
             self.data["history"] = []
@@ -67,3 +95,4 @@ class StateManager:
         # Keep only the last 50 runs in history
         self.data["history"] = self.data["history"][-50:]
         self.save()
+
