@@ -1,4 +1,6 @@
 import io
+import json
+import time
 import unittest
 import tempfile
 import shutil
@@ -12,17 +14,22 @@ from core.downloader import ResilientDownloader
 from core.scraper import AnimepaheScraper
 from core.poster_manager import PosterManager
 from core.model_manager import ModelManager
+from core.safety import SafetyGuard, SafetyViolationError
 
 class TestAnimeRefresherComponents(unittest.TestCase):
     def setUp(self):
         self.test_dir = Path(tempfile.mkdtemp())
         self.state_file = self.test_dir / "test_state.json"
         self.temp_download_dir = self.test_dir / "temp"
+        self.temp_download_dir.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
-    def test_state_manager(self):
+    # =========================================================================
+    # 1. StateManager Tests & Stress Testing
+    # =========================================================================
+    def test_state_manager_basic_operations(self):
         sm = StateManager(state_file=self.state_file)
         self.assertEqual(sm.get_viewed_count("Test Anime", 1), 0)
         
@@ -36,12 +43,43 @@ class TestAnimeRefresherComponents(unittest.TestCase):
         sm.reset_viewed_count("Test Anime", 1)
         self.assertEqual(sm.get_viewed_count("Test Anime", 1), 0)
 
-        # Test history record
-        sm.record_run(downloaded=2, errors=0, notes="Test run")
-        self.assertEqual(len(sm.data["history"]), 1)
-        self.assertEqual(sm.data["history"][0]["downloaded"], 2)
+    def test_state_manager_download_recording(self):
+        sm = StateManager(state_file=self.state_file)
+        self.assertFalse(sm.is_episode_downloaded("Solo Leveling", 12))
+        
+        sm.record_downloaded_episode("Solo Leveling", 12, "Solo Leveling - 12.mp4")
+        self.assertTrue(sm.is_episode_downloaded("Solo Leveling", 12))
+        self.assertEqual(sm.get_downloaded_episodes("Solo Leveling"), [12])
+        
+        # Duplicate record should not duplicate in list
+        sm.record_downloaded_episode("Solo Leveling", 12, "Solo Leveling - 12.mp4")
+        self.assertEqual(sm.get_downloaded_episodes("Solo Leveling"), [12])
+        
+        # Add another episode
+        sm.record_downloaded_episode("Solo Leveling", 13, "Solo Leveling - 13.mp4")
+        self.assertEqual(sorted(sm.get_downloaded_episodes("Solo Leveling")), [12, 13])
 
-    def test_ai_helper_regex_extraction(self):
+    def test_state_manager_history_and_corruption_recovery(self):
+        sm = StateManager(state_file=self.state_file)
+        for i in range(60):
+            sm.record_run(downloaded=i, errors=0, notes=f"Run {i}")
+        
+        # Must be capped at last 50 entries
+        self.assertEqual(len(sm.data["history"]), 50)
+        self.assertEqual(sm.data["history"][-1]["downloaded"], 59)
+
+        # Test corrupted JSON recovery
+        with open(self.state_file, "w", encoding="utf-8") as f:
+            f.write("{ invalid json corrupted content ...")
+        
+        sm_recovered = StateManager(state_file=self.state_file)
+        self.assertIn("history", sm_recovered.data)
+        self.assertEqual(sm_recovered.get_viewed_count("Any", 1), 0)
+
+    # =========================================================================
+    # 2. AIHelper & Filename Formatting Stress Testing
+    # =========================================================================
+    def test_ai_helper_diverse_regex_stress(self):
         ai = AIHelper()
         test_files = [
             "Classroom of the Elite Season 3 - 01.ts",
@@ -51,43 +89,105 @@ class TestAnimeRefresherComponents(unittest.TestCase):
             "Show.Name.S02E09.1080p.mkv",
             "Kaiju #8 S2 13.mp4",
             "Sakamoto Days Part 2 12.mp4",
-            "Spy x Family Season 3 38.mp4"
+            "Spy x Family Season 3 38.mp4",
+            "The Classroom of a Black Cat and a Witch 01.mp4",
+            "The Classroom of a Black Cat and a Witch 21.mp4",
+            "Show Name - Episode 05 [1080p].mp4",
+            "Show Name EP 07.mkv",
+            "Show Name 1x14.mp4",
+            "Show Name - 001.mp4",
+            "Show Name - 100.mp4",
+            "Show Name - 1050.mp4",
+            "365 Days to the Wedding - 12.mp4",
         ]
         episodes = ai.parse_episode_numbers(test_files)
-        self.assertIn(1, episodes)
-        self.assertIn(2, episodes)
-        self.assertIn(8, episodes)
-        self.assertIn(15, episodes)
-        self.assertIn(9, episodes)
-        self.assertIn(13, episodes)
-        self.assertIn(12, episodes)
-        self.assertIn(38, episodes)
+        expected = {1, 2, 8, 15, 9, 13, 12, 38, 21, 5, 7, 14, 100, 1050}
+        for exp in expected:
+            self.assertIn(exp, episodes, f"Episode {exp} failed to be extracted")
 
-    def test_sequential_filename_formatting(self):
+    def test_sequential_filename_formatting_patterns(self):
         ai = AIHelper()
-        existing = [
-            "Arifureta Shokugyou de Sekai Saikyou Season 3 - 01.ts",
-            "Arifureta Shokugyou de Sekai Saikyou Season 3 - 02.ts",
-            "Arifureta Shokugyou de Sekai Saikyou Season 3 - 15.ts"
-        ]
-        new_name = ai.format_sequential_filename(
-            anime_folder_name="Arifureta Shokugyou de Sekai Saikyou Season 3",
-            existing_filenames=existing,
+        
+        # Pattern 1: Standard hyphen with 2-digit padding
+        res1 = ai.format_sequential_filename(
+            anime_folder_name="Arifureta S3",
+            existing_filenames=["Arifureta S3 - 01.ts", "Arifureta S3 - 02.ts"],
             episode_num=16,
             downloaded_ext=".mp4"
         )
-        self.assertEqual(new_name, "Arifureta Shokugyou de Sekai Saikyou Season 3 - 16.mp4")
+        self.assertEqual(res1, "Arifureta S3 - 16.mp4")
 
+        # Pattern 2: Space without hyphen (e.g. "The Classroom of a Black Cat and a Witch 01.mp4")
+        res2 = ai.format_sequential_filename(
+            anime_folder_name="The Classroom of a Black Cat and a Witch",
+            existing_filenames=["The Classroom of a Black Cat and a Witch 01.mp4"],
+            episode_num=22,
+            downloaded_ext=".mp4"
+        )
+        self.assertEqual(res2, "The Classroom of a Black Cat and a Witch 22.mp4")
+
+        # Pattern 3: Release group with bracket tags preserved
+        res3 = ai.format_sequential_filename(
+            anime_folder_name="DanMachi S5",
+            existing_filenames=["[SubsPlease] DanMachi S5 - 01 (1080p) [ABCD1234].mkv"],
+            episode_num=11,
+            downloaded_ext=".mp4"
+        )
+        self.assertEqual(res3, "[SubsPlease] DanMachi S5 - 11 (1080p) [ABCD1234].mp4")
+
+        # Pattern 4: 3-digit padding preservation
+        res4 = ai.format_sequential_filename(
+            anime_folder_name="One Piece",
+            existing_filenames=["One Piece - 001.mp4"],
+            episode_num=2,
+            downloaded_ext=".mp4"
+        )
+        self.assertEqual(res4, "One Piece - 002.mp4")
+
+        # Pattern 5: Season / Episode (S01E01)
+        res5 = ai.format_sequential_filename(
+            anime_folder_name="Bleach",
+            existing_filenames=["Bleach.S01E01.1080p.mkv"],
+            episode_num=2,
+            downloaded_ext=".mp4"
+        )
+        self.assertEqual(res5, "Bleach.S01E02.1080p.mp4")
+
+        # Pattern 6: Empty existing files fallback to default
+        res6 = ai.format_sequential_filename(
+            anime_folder_name="Solo Leveling",
+            existing_filenames=[],
+            episode_num=1,
+            downloaded_ext=".mp4"
+        )
+        self.assertEqual(res6, "Solo Leveling - 01.mp4")
+
+    def test_ai_helper_speed_benchmark(self):
+        ai = AIHelper()
+        existing = ["My Hero Academia S7 - 01.mp4"]
+        
+        start = time.perf_counter()
+        for i in range(1, 1001):
+            _ = ai.format_sequential_filename("My Hero Academia S7", existing, i, ".mp4")
+        elapsed = time.perf_counter() - start
+        
+        # 1,000 iterations must take less than 0.15s (ensuring zero external I/O delays)
+        self.assertLess(elapsed, 0.15, f"Formatting benchmark too slow: {elapsed:.4f}s for 1000 items")
+
+    # =========================================================================
+    # 3. Fuzzy Matching & Scraper Logic
+    # =========================================================================
     def test_fuzzy_matching(self):
         sm = StateManager(state_file=self.state_file)
         scraper = AnimepaheScraper(state_manager=sm)
         local_folders = [
             "365 Days to the Wedding; Kekkon suru tte, Hontou desu ka",
             "Arifureta Shokugyou de Sekai Saikyou Season 3",
-            "Classroom of the Elite Season 3"
+            "Classroom of the Elite Season 3",
+            "Skeleton Knight in Another World S2",
+            "Rich Girl Caretaker I'm Secretly the Caregiver of the Most Popular Girl in This Rich Kid School"
         ]
         
-        # Test exact & fuzzy match with punctuation variation
         match1 = scraper.match_local_anime("Arifureta Shokugyou de Sekai Saikyou Season 3", local_folders)
         self.assertEqual(match1, "Arifureta Shokugyou de Sekai Saikyou Season 3")
 
@@ -97,32 +197,13 @@ class TestAnimeRefresherComponents(unittest.TestCase):
         match3 = scraper.match_local_anime("Classroom of the Elite 3rd Season", local_folders)
         self.assertEqual(match3, "Classroom of the Elite Season 3")
 
-    def test_poster_manager_png_conversion(self):
-        pm = PosterManager()
-        anime_folder = self.test_dir / "Solo Leveling"
-        anime_folder.mkdir(parents=True, exist_ok=True)
+        match4 = scraper.match_local_anime("Skeleton Knight in Another World II", local_folders)
+        self.assertEqual(match4, "Skeleton Knight in Another World S2")
 
-        self.assertFalse(pm.has_poster(anime_folder))
+        match5 = scraper.match_local_anime("Rich Girl Caretaker: I'm Secretly the Caregiver of the Most Popular Girl in This Rich Kid School", local_folders)
+        self.assertEqual(match5, "Rich Girl Caretaker I'm Secretly the Caregiver of the Most Popular Girl in This Rich Kid School")
 
-        # Create a synthetic test image in memory
-        img = Image.new("RGB", (200, 300), color=(73, 109, 137))
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG")
-        raw_bytes = buf.getvalue()
-
-        # Save and verify conversion to PNG
-        saved = pm.save_poster_from_bytes(raw_bytes, anime_folder)
-        self.assertTrue(saved)
-        self.assertTrue(pm.has_poster(anime_folder))
-        
-        poster_file = anime_folder / "poster.png"
-        self.assertTrue(poster_file.exists())
-        
-        # Verify saved format is true PNG
-        with Image.open(poster_file) as opened_img:
-            self.assertEqual(opened_img.format, "PNG")
-
-    def test_audio_preference_selection(self):
+    def test_audio_preference_selection_and_fallback(self):
         sm = StateManager(state_file=self.state_file)
         
         sample_options = [
@@ -132,39 +213,135 @@ class TestAnimeRefresherComponents(unittest.TestCase):
             {"text": "720p (Subbed)", "href": "http://example.com/720p-sub"}
         ]
 
-        # 1. Test SUB preference (default)
+        # 1. SUB preference (default)
         scraper_sub = AnimepaheScraper(state_manager=sm, audio_preference="sub")
         opt_sub = scraper_sub._select_preferred_source(sample_options, "Test Series", 1)
         self.assertIsNotNone(opt_sub)
         self.assertEqual(opt_sub["href"], "http://example.com/1080p-sub")
 
-        # 2. Test DUB preference
+        # 2. DUB preference
         scraper_dub = AnimepaheScraper(state_manager=sm, audio_preference="dub")
         opt_dub = scraper_dub._select_preferred_source(sample_options, "Test Series", 1)
         self.assertIsNotNone(opt_dub)
         self.assertEqual(opt_dub["href"], "http://example.com/1080p-eng")
 
-        # 3. Test STRICT SUB preference
+        # 3. STRICT SUB preference
         dub_only_options = [{"text": "1080p (English)", "href": "http://example.com/1080p-eng"}]
-        opt_strict_sub = scraper_sub._select_preferred_source(dub_only_options, "Test Series", 2)
-        # In strict sub mode, dub-only options return None
         scraper_strict_sub = AnimepaheScraper(state_manager=sm, audio_preference="sub_strict")
         opt_strict = scraper_strict_sub._select_preferred_source(dub_only_options, "Test Series", 2)
         self.assertIsNone(opt_strict)
 
+        # 4. Fallback when 1080p missing (only 720p available)
+        options_720_only = [
+            {"text": "720p (Subbed)", "href": "http://example.com/720p-sub"},
+            {"text": "480p (Subbed)", "href": "http://example.com/480p-sub"}
+        ]
+        # Runs 1 & 2 skip to wait for 1080p
+        opt_r1 = scraper_sub._select_preferred_source(options_720_only, "Fallback Anime", 1)
+        self.assertIsNone(opt_r1)
+        opt_r2 = scraper_sub._select_preferred_source(options_720_only, "Fallback Anime", 1)
+        self.assertIsNone(opt_r2)
+        # Run 3 reaches threshold -> falls back to 720p
+        opt_r3 = scraper_sub._select_preferred_source(options_720_only, "Fallback Anime", 1)
+        self.assertIsNotNone(opt_r3)
+        self.assertEqual(opt_r3["href"], "http://example.com/720p-sub")
+
+    # =========================================================================
+    # 4. PosterManager & Image Conversion Stress Testing
+    # =========================================================================
+    def test_poster_manager_formats(self):
+        pm = PosterManager()
+        anime_folder = self.test_dir / "Solo Leveling"
+        anime_folder.mkdir(parents=True, exist_ok=True)
+
+        self.assertFalse(pm.has_poster(anime_folder))
+
+        # Test with RGB JPEG
+        img_rgb = Image.new("RGB", (300, 450), color=(100, 150, 200))
+        buf = io.BytesIO()
+        img_rgb.save(buf, format="JPEG")
+        self.assertTrue(pm.save_poster_from_bytes(buf.getvalue(), anime_folder))
+        self.assertTrue(pm.has_poster(anime_folder))
+
+        poster_file = anime_folder / "poster.png"
+        self.assertTrue(poster_file.exists())
+        with Image.open(poster_file) as opened_img:
+            self.assertEqual(opened_img.format, "PNG")
+
+        # Test invalid / tiny bytes rejected
+        bad_folder = self.test_dir / "Bad Anime"
+        bad_folder.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(pm.save_poster_from_bytes(b"corrupted short bytes", bad_folder))
+        self.assertFalse(pm.has_poster(bad_folder))
+
+    # =========================================================================
+    # 5. LocalScanner Directory Scanning
+    # =========================================================================
+    def test_local_scanner(self):
+        anime_dir = self.test_dir / "Anime Unwatched"
+        anime_dir.mkdir(parents=True, exist_ok=True)
+
+        # Series 1: standard
+        s1 = anime_dir / "Series Alpha"
+        s1.mkdir()
+        (s1 / "Series Alpha - 01.mp4").write_bytes(b"video1")
+        (s1 / "Series Alpha - 02.mp4").write_bytes(b"video2")
+
+        # Series 2: space delimited
+        s2 = anime_dir / "Series Beta"
+        s2.mkdir()
+        (s2 / "Series Beta 01.mkv").write_bytes(b"video1")
+        (s2 / "Series Beta 02.mkv").write_bytes(b"video2")
+        (s2 / "Series Beta 03.mkv").write_bytes(b"video3")
+        (s2 / "extra.txt").write_bytes(b"text file")
+
+        # Hidden / Temp folder (must be ignored)
+        s_hidden = anime_dir / ".hidden_folder"
+        s_hidden.mkdir()
+        (s_hidden / "ignored.mp4").write_bytes(b"ignored")
+
+        scanner = LocalScanner(target_dir=anime_dir)
+        scanned = scanner.scan_unwatched()
+        
+        self.assertEqual(len(scanned), 2)
+        names = {f.name for f in scanned}
+        self.assertEqual(names, {"Series Alpha", "Series Beta"})
+        
+        beta_obj = next(f for f in scanned if f.name == "Series Beta")
+        self.assertEqual(beta_obj.episode_numbers, {1, 2, 3})
+        self.assertEqual(len(beta_obj.video_files), 3)
+
+    # =========================================================================
+    # 6. SafetyGuard Verification
+    # =========================================================================
+    def test_safety_guard_violations(self):
+        guard = SafetyGuard(snapshot_path=Path("nonexistent_snapshot.json"))
+        
+        # Test 1: Writing to an existing file should raise SafetyViolationError
+        existing_file = self.test_dir / "existing_file.mp4"
+        existing_file.write_bytes(b"data")
+        
+        with self.assertRaises(SafetyViolationError):
+            guard.verify_write_safety(existing_file)
+
+        # Test 2: Writing to a new nonexistent file should succeed
+        new_file = self.test_dir / "completely_new_file.mp4"
+        guard.verify_write_safety(new_file)  # Should not raise
+
+    # =========================================================================
+    # 7. ResilientDownloader Cleanup
+    # =========================================================================
     def test_downloader_temp_cleanup(self):
         dl = ResilientDownloader(temp_dir=self.temp_download_dir)
         target_anime_dir = self.test_dir / "MyAnime"
         
-        # Attempt downloading invalid URL to trigger failure & cleanup
         result = dl.download_file(
             url="http://127.0.0.1:59999/nonexistent.mp4",
             target_dir=target_anime_dir,
             final_filename="MyAnime - 01.mp4",
-            timeout_seconds=2.0
+            timeout_seconds=1.0
         )
         self.assertFalse(result)
-        # Verify no partial files left behind
         partial_files = list(self.temp_download_dir.glob("*.partial"))
         self.assertEqual(len(partial_files), 0)
 
