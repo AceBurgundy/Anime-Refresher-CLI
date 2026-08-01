@@ -26,6 +26,17 @@ DEFAULT_TARGET_FOLDER_NAME = "Anime Unwatched"
 DEFAULT_AUDIO_PREFERENCE = "sub"  # Options: "sub", "dub", "sub_strict", "dub_strict"
 VALID_AUDIO_PREFERENCES = ("sub", "dub", "sub_strict", "dub_strict")
 
+DEFAULT_PREFERRED_RESOLUTION = "1080"
+VALID_RESOLUTIONS = ("1080", "720", "480", "360")
+RESOLUTION_PRIORITY_MAP = {
+    "1080": ["1080p", "720p", "480p", "360p"],
+    "720": ["720p", "1080p", "480p", "360p"],
+    "480": ["480p", "720p", "1080p", "360p"],
+    "360": ["360p", "480p", "720p", "1080p"],
+}
+
+ERROR_REPORT_FILENAME = "error.txt"
+
 DEFAULT_SCHEDULE_TIMES = ["06:00", "12:00", "22:00"]
 DEFAULT_MIRRORS = [
     "https://animepahe.pw",
@@ -37,3 +48,4 @@ DEFAULT_MIRRORS = [
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".ts", ".avi", ".mov", ".m4v"}
 FALLBACK_MAX_RETRIES = 3
 REQUEST_DELAY_SECONDS = 60
+

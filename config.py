@@ -15,6 +15,10 @@ from constants import (
     DEFAULT_TARGET_FOLDER_NAME,
     DEFAULT_AUDIO_PREFERENCE,
     VALID_AUDIO_PREFERENCES,
+    DEFAULT_PREFERRED_RESOLUTION,
+    VALID_RESOLUTIONS,
+    RESOLUTION_PRIORITY_MAP,
+    ERROR_REPORT_FILENAME,
     DEFAULT_SCHEDULE_TIMES,
     DEFAULT_MIRRORS,
     VIDEO_EXTENSIONS,
@@ -44,6 +48,14 @@ else:
 # Audio preference: "sub", "dub", "sub_strict", "dub_strict"
 _raw_audio = os.getenv("AUDIO_PREFERENCE", DEFAULT_AUDIO_PREFERENCE).strip().lower()
 AUDIO_PREFERENCE = _raw_audio if _raw_audio in VALID_AUDIO_PREFERENCES else DEFAULT_AUDIO_PREFERENCE
+
+# Preferred resolution: "1080", "720", "480", "360"
+_raw_res = os.getenv("PREFERRED_RESOLUTION", DEFAULT_PREFERRED_RESOLUTION).strip().lower().rstrip("p")
+PREFERRED_RESOLUTION = _raw_res if _raw_res in VALID_RESOLUTIONS else DEFAULT_PREFERRED_RESOLUTION
+
+# Error report file path
+ERROR_REPORT_PATH = TARGET_DIR / ERROR_REPORT_FILENAME
+
 
 # Poster configuration
 DOWNLOAD_POSTERS = os.getenv("DOWNLOAD_POSTERS", "true").lower() in ("true", "1", "yes")
