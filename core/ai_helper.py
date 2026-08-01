@@ -169,29 +169,71 @@ class AIHelper:
         # Default standard format
         return f"{anime_folder_name} - {episode_num:02d}{downloaded_ext}"
 
-    def _ollama_format_name(self, existing_filenames: List[str], episode_num: int, ext: str) -> Optional[str]:
+    def is_title_match(self, folder_title: str, candidate_title: str) -> bool:
+        """
+        Determines whether a local anime folder title and a search result candidate title
+        refer to the exact same anime franchise and season.
+        Uses fast-path sanitized string comparison, falling back to local AI model deduction.
+        """
+        if not folder_title or not candidate_title:
+            return False
+
+        # 1. Fast Path: Normalized exact comparison
+        norm_folder = re.sub(r'[^\w\s]', ' ', folder_title).strip().lower()
+        norm_cand = re.sub(r'[^\w\s]', ' ', candidate_title).strip().lower()
+
+        # Collapse whitespace
+        norm_folder = re.sub(r'\s+', ' ', norm_folder)
+        norm_cand = re.sub(r'\s+', ' ', norm_cand)
+
+        if norm_folder == norm_cand:
+            logger.debug(f"[Fast Match] '{folder_title}' == '{candidate_title}'")
+            return True
+
+        # Normalize common season shorthand (e.g. "s2" -> "season 2", "3rd season" -> "season 3")
+        s_folder = re.sub(r'\bs(\d+)\b', r'season \1', norm_folder)
+        s_cand = re.sub(r'\bs(\d+)\b', r'season \1', norm_cand)
+        s_folder = re.sub(r'(\d+)(?:st|nd|rd|th)\s+season', r'season \1', s_folder)
+        s_cand = re.sub(r'(\d+)(?:st|nd|rd|th)\s+season', r'season \1', s_cand)
+
+        if s_folder == s_cand:
+            logger.debug(f"[Fast Season Match] '{folder_title}' == '{candidate_title}'")
+            return True
+
+        # 2. AI Path: Consult local AI / Ollama for semantic deduction
+        logger.debug(f"Titles differ. Consulting AI for match: '{folder_title}' vs '{candidate_title}'...")
         prompt = (
-            f"Here are existing filenames in an anime folder:\n"
-            + "\n".join(existing_filenames[:5]) +
-            f"\n\nBased strictly on the naming pattern above, generate the exact filename for episode {episode_num}.\n"
-            f"Output ONLY the filename (including the extension '{ext}'), with NO surrounding text or quotes."
+            f"You are an anime title comparator.\n"
+            f"Folder Title: \"{folder_title}\"\n"
+            f"Search Result Title: \"{candidate_title}\"\n\n"
+            f"Do these two titles refer to the exact same anime series and season? "
+            f"Consider alternative English/Japanese titles, Roman numerals, and season abbreviations (e.g. 'S3' = 'Season 3'), but differentiate separate franchises (e.g. 'Granblue Fantasy' is NOT 'Grand Blue').\n"
+            f"Return ONLY a JSON object: {{\"match\": true}} or {{\"match\": false}}."
         )
+
         try:
-            with httpx.Client(timeout=1.0) as client:
+            with httpx.Client(timeout=2.5) as client:
                 res = client.post(
                     f"{self.host}/api/generate",
                     json={
                         "model": self.model,
                         "prompt": prompt,
-                        "stream": False
+                        "stream": False,
+                        "format": "json"
                     }
                 )
                 if res.status_code == 200:
                     data = res.json()
-                    name = data.get("response", "").strip().strip('"').strip("'").strip("`")
-                    if name and not "\n" in name and str(episode_num) in name:
-                        return name
+                    raw_response = data.get("response", "").strip()
+                    parsed = json.loads(raw_response)
+                    if isinstance(parsed, dict) and "match" in parsed:
+                        is_matched = bool(parsed["match"])
+                        logger.debug(f"AI match decision for '{folder_title}' vs '{candidate_title}': {is_matched}")
+                        return is_matched
         except Exception as e:
-            logger.debug(f"AI filename format unavailable or timed out: {e}")
-        return None
+            logger.debug(f"AI title matching unavailable or timed out: {e}")
+
+        # Default to False if AI is unreachable or unsure to prevent downloading incorrect anime
+        return False
+
 

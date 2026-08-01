@@ -1,14 +1,17 @@
 import asyncio
 import io
+import json
 import logging
 import random
 import re
 import time
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any, Callable
 from urllib.parse import urljoin
 import httpx
+
 
 from thefuzz import fuzz
 from playwright.async_api import async_playwright, Page, BrowserContext, Browser, TimeoutError as PlaywrightTimeoutError
@@ -19,8 +22,22 @@ try:
 except ImportError:
     CAMOUFOX_AVAILABLE = False
 
-from config import BASE_URLS, HEADLESS, FALLBACK_MAX_RETRIES, PROJECT_DIR, BROWSER_TYPE, AUDIO_PREFERENCE
-from constants import POSTER_CSS_SELECTOR, POSTER_FILENAME
+from config import (
+    BASE_URLS,
+    HEADLESS,
+    FALLBACK_MAX_RETRIES,
+    PROJECT_DIR,
+    BROWSER_TYPE,
+    AUDIO_PREFERENCE,
+    PREFERRED_RESOLUTION,
+)
+from constants import (
+    POSTER_CSS_SELECTOR,
+    POSTER_FILENAME,
+    DEFAULT_PREFERRED_RESOLUTION,
+    VALID_RESOLUTIONS,
+    RESOLUTION_PRIORITY_MAP,
+)
 from core.state_manager import StateManager
 
 logger = logging.getLogger("anime_refresher.scraper")
@@ -39,13 +56,15 @@ class AnimepaheScraper:
         base_urls: List[str] = None,
         headless: bool = HEADLESS,
         browser_type: str = BROWSER_TYPE,
-        audio_preference: str = AUDIO_PREFERENCE
+        audio_preference: str = AUDIO_PREFERENCE,
+        preferred_resolution: str = PREFERRED_RESOLUTION
     ):
         self.state_manager = state_manager
         self.base_urls = base_urls or BASE_URLS
         self.headless = headless
         self.browser_type = browser_type.lower()
         self.audio_preference = audio_preference.lower()
+        self.preferred_resolution = preferred_resolution.lower().rstrip("p")
         self.active_base_url = self.base_urls[0]
         self.profile_dir = PROJECT_DIR / ".browser_profile"
         self.profile_dir.mkdir(parents=True, exist_ok=True)
@@ -53,6 +72,7 @@ class AnimepaheScraper:
         self.debug_dir.mkdir(parents=True, exist_ok=True)
         
         self.camoufox_cm = None
+
         self.playwright = None
         self.browser: Optional[Browser] = None
         self.context: Optional[BrowserContext] = None
@@ -317,10 +337,34 @@ class AnimepaheScraper:
             logger.debug(f"Fuzzy match: '{web_title}' -> '{best_match}' (score: {best_score}/100)")
         return best_match
 
+    async def search_anime_title(self, title: str) -> List[Dict[str, Any]]:
+        """
+        Queries Animepahe's internal search API for the given anime title.
+        Returns a list of search result items with session, title, episodes, poster, status, etc.
+        """
+        page = await self._create_page()
+        try:
+            results = await page.evaluate('''async (queryTitle) => {
+                try {
+                    const res = await fetch('/api?m=search&q=' + encodeURIComponent(queryTitle));
+                    if (res.ok) {
+                        const json = await res.json();
+                        return json.data || [];
+                    }
+                } catch (e) {}
+                return [];
+            }''', title)
+            return results or []
+        except Exception as e:
+            logger.error(f"Error executing search query for '{title}': {e}")
+            return []
+
+
     async def fetch_poster_for_anime(
         self,
         anime_session_or_id: str,
         title: str = ""
+
     ) -> Optional[bytes]:
         """
         Navigates to anime overview page or searches for anime, extracts .anime-poster,
@@ -427,11 +471,12 @@ class AnimepaheScraper:
         self,
         options: List[Dict[str, str]],
         anime_title: str,
-        episode_num: int
+        episode_num: int,
+        preferred_resolution: Optional[str] = None
     ) -> Optional[Dict[str, str]]:
         """
         Selects download option based on AUDIO_PREFERENCE ('sub', 'dub', 'sub_strict', 'dub_strict')
-        and resolution priority with fallback tracking.
+        and PREFERRED_RESOLUTION ('1080', '720', '480', '360') with closest-resolution fallback routing.
         """
         if not options:
             return None
@@ -465,35 +510,44 @@ class AnimepaheScraper:
         if not usable_options:
             usable_options = options
 
-        # Check for 1080p
-        target_option = None
-        has_1080p = any("1080p" in opt["text"] for opt in usable_options)
+        target_res = (preferred_resolution or self.preferred_resolution).lower().rstrip("p")
+        if target_res not in RESOLUTION_PRIORITY_MAP:
+            target_res = DEFAULT_PREFERRED_RESOLUTION
 
-        if has_1080p:
+        exact_res_tag = f"{target_res}p"
+        priority_list = RESOLUTION_PRIORITY_MAP.get(target_res, ["1080p", "720p", "480p", "360p"])
+
+        # Check for exact preferred resolution
+        has_exact = any(exact_res_tag in opt["text"] for opt in usable_options)
+        if has_exact:
             for opt in usable_options:
-                if "1080p" in opt["text"]:
-                    target_option = opt
+                if exact_res_tag in opt["text"]:
                     self.state_manager.reset_viewed_count(anime_title, episode_num)
-                    logger.info(f"Selected 1080p ({self.audio_preference.upper()}): '{target_option['text']}'")
-                    break
-        else:
-            # 1080p missing -> Execute Fallback Protocol
-            viewed_count = self.state_manager.increment_viewed_count(anime_title, episode_num)
-            logger.info(f"1080p missing for '{anime_title}' Ep {episode_num}. Retry count: {viewed_count}/{FALLBACK_MAX_RETRIES}")
-            if viewed_count >= FALLBACK_MAX_RETRIES:
-                logger.info(f"Threshold reached ({viewed_count} runs). Falling back to next available resolution.")
-                for res in ["720p", "480p", "360p"]:
-                    match = next((opt for opt in usable_options if res in opt["text"]), None)
-                    if match:
-                        target_option = match
-                        break
-                if not target_option and usable_options:
-                    target_option = usable_options[0]
-            else:
-                logger.info(f"Skipping episode {episode_num} for this run awaiting 1080p release.")
-                return None
+                    logger.info(f"Selected exact preferred {exact_res_tag} ({self.audio_preference.upper()}): '{opt['text']}'")
+                    return opt
 
-        return target_option
+        # Exact preferred resolution missing -> Execute Wait & Retry Protocol
+        viewed_count = self.state_manager.increment_viewed_count(anime_title, episode_num)
+        logger.info(f"{exact_res_tag} missing for '{anime_title}' Ep {episode_num}. Retry count: {viewed_count}/{FALLBACK_MAX_RETRIES}")
+
+        if viewed_count < FALLBACK_MAX_RETRIES:
+            logger.info(f"Skipping episode {episode_num} for this run awaiting {exact_res_tag} release.")
+            return None
+
+        # Threshold reached -> Closest resolution fallback routing
+        logger.info(f"Threshold reached ({viewed_count} runs). Falling back to closest available resolution.")
+        for res_tag in priority_list:
+            match = next((opt for opt in usable_options if res_tag in opt["text"]), None)
+            if match:
+                logger.info(f"Selected closest fallback resolution '{res_tag}': '{match['text']}'")
+                return match
+
+        # Final fallback to first usable option
+        if usable_options:
+            return usable_options[0]
+
+        return None
+
 
     async def get_show_episodes(self, play_url: str) -> Tuple[str, Dict[int, str]]:
         """
@@ -621,6 +675,7 @@ class AnimepaheScraper:
         episode_num: int,
         play_url: str,
         temp_target_file: Path,
+        preferred_resolution: Optional[str] = None,
         progress_callback: Optional[Callable[[float, int, int, float], None]] = None
     ) -> bool:
         """
@@ -654,13 +709,19 @@ class AnimepaheScraper:
                 logger.warning(f"No download options found in dropdown for '{anime_title}' Ep {episode_num}")
                 return False
 
-            # Select target option using audio preference rules
-            target_option = self._select_preferred_source(options, anime_title, episode_num)
+            # Select target option using audio preference and resolution rules
+            target_option = self._select_preferred_source(
+                options=options,
+                anime_title=anime_title,
+                episode_num=episode_num,
+                preferred_resolution=preferred_resolution
+            )
             if not target_option:
                 return False
 
             target_href = target_option["href"]
             logger.info(f"Selected resolution link: '{target_option['text']}' -> {target_href}")
+
 
             # Navigate to redirect page
             logger.debug(f"Navigating to redirect page: {target_href}")
