@@ -40,9 +40,9 @@ ERROR_REPORT_FILENAME = "error.txt"
 DEFAULT_SCHEDULE_TIMES = ["06:00", "12:00", "22:00"]
 DEFAULT_MIRRORS = [
     "https://animepahe.pw",
-    "https://animepahe.ru",
     "https://animepahe.org",
     "https://animepahe.com",
+    "https://animepahe.si",
 ]
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".ts", ".avi", ".mov", ".m4v"}

@@ -181,18 +181,39 @@ class AnimepaheScraper:
             except Exception:
                 title = ""
 
-            is_cf_challenge = "Just a moment" in title or title.startswith("Loading")
-            if not is_cf_challenge and title.strip():
-                logger.debug(f"Cloudflare verification cleared (Title: '{title}')")
-                return True
+            title_clean = title.strip()
+            is_cf_challenge = (
+                not title_clean
+                or "Just a moment" in title
+                or title.startswith("Loading")
+                or "Attention Required" in title
+                or "Turnstile" in title
+                or "Cloudflare" in title
+                or "502" in title
+                or "503" in title
+                or "520" in title
+                or "403" in title
+            )
+
+            if not is_cf_challenge:
+                # Double check DOM has rendered content
+                try:
+                    has_content = await page.evaluate('''() => {
+                        return Boolean(document.querySelector('nav, .navbar, .theatre, .episode, #search, .theatre-info, h1, body') && document.body && document.body.innerText.length > 50);
+                    }''')
+                    if has_content:
+                        logger.debug(f"Cloudflare verification cleared (Title: '{title}')")
+                        return True
+                except Exception:
+                    pass
 
             logger.debug(f"Cloudflare wait ({sec+2}s/{max_wait}s): Title = '{title}'")
             
             # Check frames for Turnstile checkbox
             try:
                 for frame in page.frames:
-                    if "cloudflare" in frame.url or "turnstile" in frame.url:
-                        box = await frame.query_selector("input[type='checkbox']") or await frame.query_selector(".ctp-checkbox-label")
+                    if "cloudflare" in frame.url or "turnstile" in frame.url or "challenge" in frame.url:
+                        box = await frame.query_selector("input[type='checkbox'], .ctp-checkbox-label, #cf-stage, #challenge-stage")
                         if box:
                             logger.debug("Found Cloudflare Turnstile checkbox. Clicking...")
                             await box.click()
@@ -201,8 +222,20 @@ class AnimepaheScraper:
 
             await asyncio.sleep(2)
 
-        title = await page.title()
-        return "Just a moment" not in title and not title.startswith("Loading")
+        try:
+            title = await page.title()
+            title_clean = title.strip()
+            is_valid = (
+                title_clean != ""
+                and "Just a moment" not in title
+                and not title.startswith("Loading")
+                and "Attention Required" not in title
+                and "Turnstile" not in title
+                and "Cloudflare" not in title
+            )
+            return is_valid
+        except Exception:
+            return False
 
     async def find_active_mirror(self) -> str:
         """Tests base URLs and returns the first responsive Animepahe mirror."""
@@ -219,6 +252,7 @@ class AnimepaheScraper:
             except Exception as e:
                 logger.debug(f"Mirror {url} failed: {e}")
 
+        logger.warning("No Animepahe mirror passed Cloudflare challenge verification.")
         self.active_base_url = self.base_urls[0]
         return self.base_urls[0]
 
@@ -344,16 +378,47 @@ class AnimepaheScraper:
         """
         page = await self._create_page()
         try:
-            results = await page.evaluate('''async (queryTitle) => {
-                try {
-                    const res = await fetch('/api?m=search&q=' + encodeURIComponent(queryTitle));
-                    if (res.ok) {
-                        const json = await res.json();
-                        return json.data || [];
+            current_url = page.url or ""
+            current_title = ""
+            try:
+                current_title = await page.title()
+            except Exception:
+                pass
+
+            if (
+                not current_url
+                or current_url == "about:blank"
+                or "__cf_chl" in current_url
+                or "Loading" in current_title
+                or "Just a moment" in current_title
+            ):
+                try:
+                    await page.goto(self.active_base_url, wait_until="commit", timeout=15000)
+                    await self._handle_cloudflare_if_present(page, max_wait=15)
+                except Exception as ne:
+                    logger.debug(f"Pre-search navigation to {self.active_base_url} encountered: {ne}")
+
+            results = await asyncio.wait_for(
+                page.evaluate('''async (queryTitle) => {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 8000);
+                    try {
+                        const res = await fetch('/api?m=search&q=' + encodeURIComponent(queryTitle), {
+                            signal: controller.signal,
+                            headers: { 'Accept': 'application/json' }
+                        });
+                        clearTimeout(timeoutId);
+                        if (res.ok) {
+                            const json = await res.json();
+                            return json.data || [];
+                        }
+                    } catch (e) {
+                        clearTimeout(timeoutId);
                     }
-                } catch (e) {}
-                return [];
-            }''', title)
+                    return [];
+                }''', title),
+                timeout=12.0
+            )
             return results or []
         except Exception as e:
             logger.error(f"Error executing search query for '{title}': {e}")
@@ -604,13 +669,24 @@ class AnimepaheScraper:
                 logger.debug(f"Fetching complete episode list via release API for session: {anime_session}")
                 current_p = 1
                 while current_p <= 10:
-                    api_data = await page.evaluate(f'''async () => {{
-                        try {{
-                            const res = await fetch('/api?m=release&id={anime_session}&sort=episode_asc&page={current_p}');
-                            if (res.ok) return await res.json();
-                        }} catch (e) {{}}
-                        return null;
-                    }}''')
+                    api_data = await asyncio.wait_for(
+                        page.evaluate(f'''async () => {{
+                            const controller = new AbortController();
+                            const timeoutId = setTimeout(() => controller.abort(), 8000);
+                            try {{
+                                const res = await fetch('/api?m=release&id={anime_session}&sort=episode_asc&page={current_p}', {{
+                                    signal: controller.signal,
+                                    headers: {{ 'Accept': 'application/json' }}
+                                }});
+                                clearTimeout(timeoutId);
+                                if (res.ok) return await res.json();
+                            }} catch (e) {{
+                                clearTimeout(timeoutId);
+                            }}
+                            return null;
+                        }}'''),
+                        timeout=12.0
+                    )
 
                     if not api_data or not api_data.get("data"):
                         break

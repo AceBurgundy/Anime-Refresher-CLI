@@ -175,7 +175,12 @@ async def _async_pipeline(
                 if not stream_events:
                     logger.info(f"[{idx}/{len(local_folders)}] Searching catalog for: '{folder_name}'")
 
-                search_results = await scraper.search_anime_title(folder_name)
+                try:
+                    search_results = await asyncio.wait_for(scraper.search_anime_title(folder_name), timeout=20.0)
+                except asyncio.TimeoutError:
+                    search_results = []
+                    logger.warning(f"Search request timed out (20s) for '{folder_name}'.")
+
                 await scraper.jitter(0.8, 1.5)
 
                 if not search_results:
@@ -228,7 +233,13 @@ async def _async_pipeline(
                     logger.info(f"Matched: '{folder_name}' -> '{candidate_title}' (Session: {candidate_session})")
 
                 play_url_target = f"{scraper.active_base_url}/play/{candidate_session}"
-                _, catalog_episodes = await scraper.get_show_episodes(play_url_target)
+                catalog_episodes = {}
+                try:
+                    _, catalog_episodes = await asyncio.wait_for(scraper.get_show_episodes(play_url_target), timeout=45.0)
+                except asyncio.TimeoutError:
+                    logger.warning(f"Episode catalog retrieval timed out (45s) for '{folder_name}'.")
+                except Exception as e:
+                    logger.error(f"Failed to retrieve catalog for '{folder_name}': {e}")
 
                 existing_eps = folder_obj.episode_numbers
                 for ep_num, ep_play_url in sorted(catalog_episodes.items()):
@@ -318,13 +329,19 @@ async def _async_pipeline(
                 error_trace = ""
 
                 try:
-                    dl_success = await scraper.download_episode_to_temp(
-                        anime_title=anime_name,
-                        episode_num=ep_num,
-                        play_url=play_url,
-                        temp_target_file=temp_path,
-                        preferred_resolution=preferred_resolution
+                    dl_success = await asyncio.wait_for(
+                        scraper.download_episode_to_temp(
+                            anime_title=anime_name,
+                            episode_num=ep_num,
+                            play_url=play_url,
+                            temp_target_file=temp_path,
+                            preferred_resolution=preferred_resolution
+                        ),
+                        timeout=300.0  # 5 minutes maximum per episode download
                     )
+                except asyncio.TimeoutError:
+                    dl_success = False
+                    error_msg = "Download timed out after 300 seconds"
                 except Exception as dl_err:
                     dl_success = False
                     error_msg = str(dl_err)
