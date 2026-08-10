@@ -8,12 +8,13 @@ from config import (
     PROJECT_DIR,
     TARGET_DIR,
     AUDIO_PREFERENCE,
+    PREFERRED_RESOLUTION,
     MODEL_PATH,
     MODEL_URL,
     SCHEDULE_TIMES,
     BASE_URLS,
 )
-from constants import VALID_AUDIO_PREFERENCES
+from constants import VALID_AUDIO_PREFERENCES, VALID_RESOLUTIONS
 from core.model_manager import model_manager
 from core.pipeline import run_pipeline
 
@@ -57,6 +58,7 @@ def show_guide_menu() -> None:
     print("CURRENT ACTIVE SETTINGS (.env):")
     print(f"  Target Anime Directory:     {TARGET_DIR}")
     print(f"  Audio Preference:           {AUDIO_PREFERENCE.upper()} (sub, dub, sub_strict, dub_strict)")
+    print(f"  Preferred Resolution:       {PREFERRED_RESOLUTION}p ({', '.join(VALID_RESOLUTIONS)})")
     print(f"  AI Model File:              {MODEL_PATH.name} ({model_size}) -> {model_status}")
     print(f"  Model Download Link:        {MODEL_URL[:65]}...")
     print(f"  Automated Schedule Times:   {', '.join(SCHEDULE_TIMES)}")
@@ -70,8 +72,8 @@ def show_guide_menu() -> None:
     print("-" * 80)
     
     print("\n  --start-automation")
-    print("      Description:  Scrapes Animepahe for recent episode releases, compares them against")
-    print("                    your local series folders, and downloads all missing episodes.")
+    print("      Description:  Searches Animepahe for all local series folders, verifies titles via AI,")
+    print("                    and downloads all missing episodes matching your audio/resolution rules.")
     print("      Instructions: Use for standard episode syncing.")
     print("      Example:      python main.py --start-automation")
 
@@ -87,9 +89,14 @@ def show_guide_menu() -> None:
     print("      Instructions: Run to ensure every series folder has official cover art.")
     print("      Example:      python main.py --synchronize-posters")
 
+    print("\n  --preferred-resolution <RESOLUTION>")
+    print("      Description:  Overrides the preferred video resolution for this run.")
+    print("      Expected:     '1080', '720', '480', or '360'.")
+    print("      Example:      python main.py --start-automation --preferred-resolution 720")
+
     print("\n  --dry-run")
     print("      Description:  Simulates the entire process without writing or downloading files.")
-    print("      Instructions: Use to test scraper detection logic and verify filename formatting.")
+    print("      Instructions: Use to test search matching logic and verify filename formatting.")
     print("      Example:      python main.py --start-automation --dry-run")
 
     print("\n  --single-cycle")
@@ -126,6 +133,11 @@ def show_guide_menu() -> None:
     print("      Expected:     'sub' (default), 'dub', 'sub_strict', or 'dub_strict'.")
     print("      Example:      python main.py --set-audio-preference dub")
 
+    print("\n  --set-preferred-resolution <RESOLUTION>")
+    print("      Description:  Sets default download resolution preference in .env.")
+    print("      Expected:     '1080' (default), '720', '480', or '360'.")
+    print("      Example:      python main.py --set-preferred-resolution 720")
+
     print("\n  --set-model-url \"<DIRECT_URL>\"")
     print("      Description:  Updates the HTTP/HTTPS link to download the GGUF model file.")
     print("      Expected:     A valid direct download URL to a GGUF model.")
@@ -160,9 +172,10 @@ def main():
     )
 
     # Execution Flags
-    parser.add_argument("--start-automation", action="store_true", help="Scrapes and downloads missing anime episodes")
+    parser.add_argument("--start-automation", action="store_true", help="Searches and downloads missing anime episodes")
     parser.add_argument("--start-automation-stream", action="store_true", help="Outputs real-time type-prepended JSON stream on stdout")
     parser.add_argument("--synchronize-posters", action="store_true", help="Scans anime folders and downloads missing poster.png cover images")
+    parser.add_argument("--preferred-resolution", type=str, default=None, metavar="RES", help="Overrides preferred resolution ('1080', '720', '480', '360')")
     parser.add_argument("--dry-run", action="store_true", help="Simulates execution without downloading or modifying files")
     parser.add_argument("--single-cycle", action="store_true", help="Runs one pass and exits immediately")
     parser.add_argument("--maximum-downloads", type=int, default=None, metavar="NUMBER", help="Maximum number of episode downloads allowed in this run")
@@ -172,6 +185,7 @@ def main():
     # Configuration Flags
     parser.add_argument("--set-target-directory", type=str, metavar="PATH", help="Updates target anime storage directory in .env")
     parser.add_argument("--set-audio-preference", type=str, metavar="PREF", help="Sets audio preference ('sub', 'dub', 'sub_strict', 'dub_strict')")
+    parser.add_argument("--set-preferred-resolution", type=str, metavar="RES", help="Sets preferred resolution ('1080', '720', '480', '360') in .env")
     parser.add_argument("--set-model-url", type=str, metavar="URL", help="Updates the GGUF model download URL in .env")
     parser.add_argument("--download-model", action="store_true", help="Downloads and verifies the AI model file")
     parser.add_argument("--setup-task-scheduler", action="store_true", help="Registers automated Windows Task Scheduler triggers")
@@ -193,6 +207,15 @@ def main():
             update_env_variable("AUDIO_PREFERENCE", pref)
         else:
             print(f"[ERROR] Invalid audio preference '{pref}'. Must be one of: {', '.join(VALID_AUDIO_PREFERENCES)}")
+            return 1
+        config_action_taken = True
+
+    if args.set_preferred_resolution:
+        res_val = args.set_preferred_resolution.strip().lower().rstrip("p")
+        if res_val in VALID_RESOLUTIONS:
+            update_env_variable("PREFERRED_RESOLUTION", res_val)
+        else:
+            print(f"[ERROR] Invalid preferred resolution '{res_val}'. Must be one of: {', '.join(VALID_RESOLUTIONS)}")
             return 1
         config_action_taken = True
 
@@ -237,6 +260,10 @@ def main():
         is_auto = True
         is_poster = True
 
+    selected_res = args.preferred_resolution.strip().lower().rstrip("p") if args.preferred_resolution else PREFERRED_RESOLUTION
+    if selected_res not in VALID_RESOLUTIONS:
+        selected_res = PREFERRED_RESOLUTION
+
     return run_pipeline(
         start_automation=is_auto,
         synchronize_posters=is_poster,
@@ -244,9 +271,11 @@ def main():
         dry_run=args.dry_run,
         single_cycle=args.single_cycle,
         maximum_downloads=args.maximum_downloads,
+        preferred_resolution=selected_res,
         headful_browser=args.headful_browser,
         verbose=args.verbose
     )
 
 if __name__ == "__main__":
     sys.exit(main())
+

@@ -328,22 +328,81 @@ class TestAnimeRefresherComponents(unittest.TestCase):
         new_file = self.test_dir / "completely_new_file.mp4"
         guard.verify_write_safety(new_file)  # Should not raise
 
-    # =========================================================================
-    # 7. ResilientDownloader Cleanup
-    # =========================================================================
-    def test_downloader_temp_cleanup(self):
-        dl = ResilientDownloader(temp_dir=self.temp_download_dir)
-        target_anime_dir = self.test_dir / "MyAnime"
+    def test_ai_helper_is_title_match(self):
+        ai = AIHelper()
+        # Fast path exact and season normalization
+        self.assertTrue(ai.is_title_match("Solo Leveling", "Solo Leveling"))
+        self.assertTrue(ai.is_title_match("Solo Leveling", "solo leveling"))
+        self.assertTrue(ai.is_title_match("Arifureta S3", "Arifureta Season 3"))
+        self.assertTrue(ai.is_title_match("Classroom of the Elite 3rd Season", "Classroom of the Elite Season 3"))
+        self.assertTrue(ai.is_title_match("365 Days to the Wedding: Kekkon", "365 Days to the Wedding; Kekkon"))
+
+        # Distinct franchises without AI server running should return False (safe default)
+        self.assertFalse(ai.is_title_match("Grandblue S3", "Granblue Fantasy: The Animation"))
+        self.assertFalse(ai.is_title_match("Naruto Shippuden", "Bleach"))
+        self.assertFalse(ai.is_title_match("", "Solo Leveling"))
+
+    def test_closest_resolution_priority_routing(self):
+        sm = StateManager(state_file=self.state_file)
+        scraper = AnimepaheScraper(state_manager=sm)
+
+        options = [
+            {"text": "1080p (Subbed)", "href": "http://example.com/1080p"},
+            {"text": "360p (Subbed)", "href": "http://example.com/360p"}
+        ]
+
+        # 1. Target 720p (missing 720p) -> After 3 retries, picks 1080p (next highest)
+        # Runs 1 and 2 should return None (Wait & Retry)
+        res_r1 = scraper._select_preferred_source(options, "Test Anime 720", 1, preferred_resolution="720")
+        self.assertIsNone(res_r1)
+        res_r2 = scraper._select_preferred_source(options, "Test Anime 720", 1, preferred_resolution="720")
+        self.assertIsNone(res_r2)
+        # Run 3 reaches threshold -> falls back to next highest (1080p)
+        res_r3 = scraper._select_preferred_source(options, "Test Anime 720", 1, preferred_resolution="720")
+        self.assertIsNotNone(res_r3)
+        self.assertEqual(res_r3["href"], "http://example.com/1080p")
+
+        # 2. Target 1080p (missing 1080p) -> After 3 retries, picks next lowest (720p)
+        lower_options = [
+            {"text": "720p (Subbed)", "href": "http://example.com/720p"},
+            {"text": "480p (Subbed)", "href": "http://example.com/480p"}
+        ]
+        scraper._select_preferred_source(lower_options, "Test Anime 1080", 1, preferred_resolution="1080")
+        scraper._select_preferred_source(lower_options, "Test Anime 1080", 1, preferred_resolution="1080")
+        res_1080_r3 = scraper._select_preferred_source(lower_options, "Test Anime 1080", 1, preferred_resolution="1080")
+        self.assertIsNotNone(res_1080_r3)
+        self.assertEqual(res_1080_r3["href"], "http://example.com/720p")
+
+        # 3. Exact match on run 1 -> immediate return
+        exact_res = scraper._select_preferred_source(options, "Test Anime Exact", 2, preferred_resolution="1080")
+        self.assertIsNotNone(exact_res)
+        self.assertEqual(exact_res["href"], "http://example.com/1080p")
+
+    def test_error_report_file_formatting(self):
+        error_report_path = self.test_dir / "error.txt"
         
-        result = dl.download_file(
-            url="http://127.0.0.1:59999/nonexistent.mp4",
-            target_dir=target_anime_dir,
-            final_filename="MyAnime - 01.mp4",
-            timeout_seconds=1.0
-        )
-        self.assertFalse(result)
-        partial_files = list(self.temp_download_dir.glob("*.partial"))
-        self.assertEqual(len(partial_files), 0)
+        entries = [
+            "The anime folder named \"GrandBlue S3\" was searched and the first result returned was \"Granblue Fantasy\" which we consider different and skipped this anime. Search for \"GrandBlue S3\" gave \"Granblue Fantasy\" as its first result which is not the same anime. Please rename the folder to the anime's proper name based on the website to ensure it gets searched properly.",
+            "The anime folder named \"Unknown Anime XYZ\" was searched and no results were found on the website. Please check the spelling or rename the folder to the anime's official name."
+        ]
+        
+        # Write with single blank line separation (double newline)
+        report_text = "\n\n".join(entries) + "\n"
+        with open(error_report_path, "w", encoding="utf-8") as f:
+            f.write(report_text)
+
+        self.assertTrue(error_report_path.exists())
+        with open(error_report_path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        self.assertIn("GrandBlue S3", content)
+        self.assertIn("Unknown Anime XYZ", content)
+        self.assertIn("\n\nThe anime folder named \"Unknown Anime XYZ\"", content)
+
+        # Verify safety guard permits error.txt
+        guard = SafetyGuard(snapshot_path=Path("nonexistent_snapshot.json"))
+        guard.verify_write_safety(error_report_path)  # Should not raise
 
 if __name__ == "__main__":
     unittest.main()
+

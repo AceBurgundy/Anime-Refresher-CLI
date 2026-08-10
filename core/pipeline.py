@@ -11,6 +11,8 @@ from config import (
     TARGET_DIR,
     TEMP_DIR,
     AUDIO_PREFERENCE,
+    PREFERRED_RESOLUTION,
+    ERROR_REPORT_PATH,
     HEADLESS,
     BROWSER_TYPE,
     REQUEST_DELAY_SECONDS,
@@ -66,6 +68,7 @@ async def _async_pipeline(
     dry_run: bool,
     single_cycle: bool,
     maximum_downloads: Optional[int],
+    preferred_resolution: str,
     headful_browser: bool,
     verbose: bool
 ) -> int:
@@ -75,7 +78,6 @@ async def _async_pipeline(
     # Step 1: Arm SafetyGuard
     if not stream_events:
         logger.info("[Step 1/5] Arming SafetyGuard snapshot verification...")
-    # Safety guard is initialized globally and loads the snapshot automatically
 
     # Step 2: Verify models/ directory and AI Model presence
     if not stream_events:
@@ -101,7 +103,6 @@ async def _async_pipeline(
         logger.info(f"[Step 3/5] Scanning local unwatched anime collection in: {TARGET_DIR}")
     scanner = LocalScanner(TARGET_DIR)
     local_folders = scanner.scan_unwatched()
-    folder_names = [f.name for f in local_folders]
 
     if not stream_events:
         logger.info(f"Found {len(local_folders)} local anime series directories.")
@@ -114,13 +115,22 @@ async def _async_pipeline(
 
     total_downloads_completed = 0
     total_posters_saved = 0
+    error_report_entries: List[str] = []
+
+    # Reset error report file at the beginning of each run
+    if ERROR_REPORT_PATH.exists():
+        try:
+            ERROR_REPORT_PATH.unlink()
+        except Exception as e:
+            logger.debug(f"Could not reset existing error report: {e}")
 
     # Start stealth browser session
     async with AnimepaheScraper(
         state_manager=state_manager,
         headless=headless_mode,
         browser_type=BROWSER_TYPE,
-        audio_preference=AUDIO_PREFERENCE
+        audio_preference=AUDIO_PREFERENCE,
+        preferred_resolution=preferred_resolution
     ) as scraper:
         await scraper.find_active_mirror()
 
@@ -153,57 +163,92 @@ async def _async_pipeline(
 
                 await asyncio.sleep(1.0)
 
-        # Step 5: Episode Download Automation
+        # Step 5: Episode Download Automation (Search-by-Name Discovery)
         if start_automation:
             if not stream_events:
-                logger.info("\n[Step 5/5] Scraping mirror catalog for new episode releases...")
-            recent_releases = await scraper.scrape_recent_releases(max_pages=3)
+                logger.info("\n[Step 5/5] Searching Animepahe for series and cataloging missing episodes...")
 
-            # Match releases with local series
-            matched_map: Dict[str, Dict[str, Any]] = {}
-            for item in recent_releases:
-                web_title = item["title"]
-                matched_local = scraper.match_local_anime(web_title, folder_names)
-                if matched_local:
-                    if matched_local not in matched_map:
-                        matched_map[matched_local] = {
-                            "web_title": web_title,
-                            "play_url": item["play_url"],
-                            "episodes": {}
-                        }
-
-            if not stream_events:
-                logger.info(f"Matched {len(matched_map)} active series in local collection.")
-
-            # Evaluate missing episodes per matched series
             missing_queue: List[Dict[str, Any]] = []
 
-            for local_name, info in matched_map.items():
-                folder_obj = next((f for f in local_folders if f.name == local_name), None)
-                if not folder_obj:
+            for idx, folder_obj in enumerate(local_folders, start=1):
+                folder_name = folder_obj.name
+                if not stream_events:
+                    logger.info(f"[{idx}/{len(local_folders)}] Searching catalog for: '{folder_name}'")
+
+                search_results = await scraper.search_anime_title(folder_name)
+                await scraper.jitter(0.8, 1.5)
+
+                if not search_results:
+                    err_msg = (
+                        f"The anime folder named \"{folder_name}\" was searched and no results were found on the website. "
+                        f"Please check the spelling or rename the folder to the anime's official name."
+                    )
+                    error_report_entries.append(err_msg)
+                    if not stream_events:
+                        logger.warning(f"No search results found for '{folder_name}'.")
+                    if stream_events:
+                        emit_stream_event(
+                            anime_name=folder_name,
+                            episode_num=0,
+                            filename="",
+                            status="failed",
+                            short_error_message="No search results found",
+                            error_log_message=err_msg
+                        )
                     continue
 
-                existing_eps = folder_obj.episode_numbers
-                _, catalog_episodes = await scraper.get_show_episodes(info["play_url"])
+                first_candidate = search_results[0]
+                candidate_title = first_candidate.get("title", "").strip()
+                candidate_session = first_candidate.get("session", "").strip()
 
+                is_match = ai_helper.is_title_match(folder_name, candidate_title)
+                if not is_match:
+                    err_msg = (
+                        f"The anime folder named \"{folder_name}\" was searched and the first result returned was "
+                        f"\"{candidate_title}\" which we consider different and skipped this anime. "
+                        f"Search for \"{folder_name}\" gave \"{candidate_title}\" as its first result which is not the same anime. "
+                        f"Please rename the folder to the anime's proper name based on the website to ensure it gets searched properly."
+                    )
+                    error_report_entries.append(err_msg)
+                    if not stream_events:
+                        logger.warning(f"Title mismatch: '{folder_name}' != '{candidate_title}'")
+                    if stream_events:
+                        emit_stream_event(
+                            anime_name=folder_name,
+                            episode_num=0,
+                            filename="",
+                            status="failed",
+                            short_error_message="Title mismatch",
+                            error_log_message=err_msg
+                        )
+                    continue
+
+                # Matched anime -> Retrieve episode catalog
+                if not stream_events:
+                    logger.info(f"Matched: '{folder_name}' -> '{candidate_title}' (Session: {candidate_session})")
+
+                play_url_target = f"{scraper.active_base_url}/play/{candidate_session}"
+                _, catalog_episodes = await scraper.get_show_episodes(play_url_target)
+
+                existing_eps = folder_obj.episode_numbers
                 for ep_num, ep_play_url in sorted(catalog_episodes.items()):
                     if ep_num not in existing_eps:
                         missing_queue.append({
-                            "anime_name": local_name,
+                            "anime_name": folder_name,
                             "episode_num": ep_num,
                             "play_url": ep_play_url,
                             "folder_obj": folder_obj
                         })
                         if stream_events:
                             emit_stream_event(
-                                anime_name=local_name,
+                                anime_name=folder_name,
                                 episode_num=ep_num,
-                                filename=f"{local_name} - {ep_num:02d}.mp4",
+                                filename=f"{folder_name} - {ep_num:02d}.mp4",
                                 status="queue"
                             )
 
             if not stream_events:
-                logger.info(f"Total missing episodes scheduled: {len(missing_queue)}")
+                logger.info(f"\nTotal missing episodes scheduled across library: {len(missing_queue)}")
 
             # Process Download Queue
             for item in missing_queue:
@@ -277,7 +322,8 @@ async def _async_pipeline(
                         anime_title=anime_name,
                         episode_num=ep_num,
                         play_url=play_url,
-                        temp_target_file=temp_path
+                        temp_target_file=temp_path,
+                        preferred_resolution=preferred_resolution
                     )
                 except Exception as dl_err:
                     dl_success = False
@@ -305,6 +351,8 @@ async def _async_pipeline(
                                 total_bytes=file_size
                             )
                     else:
+                        err_entry = f"The anime folder named \"{anime_name}\" failed to move downloaded episode {ep_num} into the target folder under SafetyGuard validation."
+                        error_report_entries.append(err_entry)
                         if stream_events:
                             emit_stream_event(
                                 anime_name=anime_name,
@@ -315,6 +363,8 @@ async def _async_pipeline(
                                 error_log_message="Failed to move temp file to target directory under SafetyGuard validation."
                             )
                 else:
+                    err_entry = f"The anime folder named \"{anime_name}\" encountered an error while downloading episode {ep_num}: {error_msg or 'Stream resolution or download timed out'}."
+                    error_report_entries.append(err_entry)
                     if stream_events:
                         emit_stream_event(
                             anime_name=anime_name,
@@ -331,17 +381,35 @@ async def _async_pipeline(
                         logger.info(f"Cooldown delay ({REQUEST_DELAY_SECONDS}s)...")
                     await asyncio.sleep(min(REQUEST_DELAY_SECONDS, 5) if dry_run else REQUEST_DELAY_SECONDS)
 
+    # Write or remove error.txt in TARGET_DIR
+    if error_report_entries:
+        try:
+            report_text = "\n\n".join(error_report_entries) + "\n"
+            with open(ERROR_REPORT_PATH, "w", encoding="utf-8") as f:
+                f.write(report_text)
+            if not stream_events:
+                logger.info(f"\n[!] Error report saved ({len(error_report_entries)} entries): {ERROR_REPORT_PATH}")
+        except Exception as e:
+            logger.error(f"Failed to write error report to {ERROR_REPORT_PATH}: {e}")
+    else:
+        if ERROR_REPORT_PATH.exists():
+            try:
+                ERROR_REPORT_PATH.unlink()
+            except Exception:
+                pass
+
     if not stream_events:
         logger.info("\n=================================================================")
         logger.info("                  PIPELINE EXECUTION SUMMARY")
         logger.info("=================================================================")
         logger.info(f"Episodes Downloaded:  {total_downloads_completed}")
         logger.info(f"Posters Synchronized: {total_posters_saved}")
+        logger.info(f"Errors Recorded:      {len(error_report_entries)}")
         logger.info("=================================================================\n")
 
     state_manager.record_run(
         downloaded=total_downloads_completed,
-        errors=0,
+        errors=len(error_report_entries),
         notes=f"Posters: {total_posters_saved}"
     )
 
@@ -354,6 +422,7 @@ def run_pipeline(
     dry_run: bool = False,
     single_cycle: bool = False,
     maximum_downloads: Optional[int] = None,
+    preferred_resolution: str = PREFERRED_RESOLUTION,
     headful_browser: bool = False,
     verbose: bool = False
 ) -> int:
@@ -367,7 +436,9 @@ def run_pipeline(
             dry_run=dry_run,
             single_cycle=single_cycle,
             maximum_downloads=maximum_downloads,
+            preferred_resolution=preferred_resolution,
             headful_browser=headful_browser,
             verbose=verbose
         )
     )
+
