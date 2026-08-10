@@ -70,7 +70,8 @@ async def _async_pipeline(
     maximum_downloads: Optional[int],
     preferred_resolution: str,
     headful_browser: bool,
-    verbose: bool
+    verbose: bool,
+    exceptions: Optional[List[str]] = None
 ) -> int:
     """Core asynchronous automation pipeline implementation."""
     headless_mode = False if headful_browser else HEADLESS
@@ -101,7 +102,7 @@ async def _async_pipeline(
     # Step 3: Scan Local Anime Collection
     if not stream_events:
         logger.info(f"[Step 3/5] Scanning local unwatched anime collection in: {TARGET_DIR}")
-    scanner = LocalScanner(TARGET_DIR)
+    scanner = LocalScanner(TARGET_DIR, exceptions=exceptions)
     local_folders = scanner.scan_unwatched()
 
     if not stream_events:
@@ -441,7 +442,8 @@ def run_pipeline(
     maximum_downloads: Optional[int] = None,
     preferred_resolution: str = PREFERRED_RESOLUTION,
     headful_browser: bool = False,
-    verbose: bool = False
+    verbose: bool = False,
+    exceptions: Optional[List[str]] = None
 ) -> int:
     """Synchronous entry point that sets up logging and runs the async pipeline."""
     setup_logging(verbose=verbose, stream_events=stream_events)
@@ -455,7 +457,8 @@ def run_pipeline(
             maximum_downloads=maximum_downloads,
             preferred_resolution=preferred_resolution,
             headful_browser=headful_browser,
-            verbose=verbose
+            verbose=verbose,
+            exceptions=exceptions
         )
     )
 

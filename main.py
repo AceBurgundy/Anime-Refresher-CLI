@@ -92,7 +92,16 @@ def show_guide_menu() -> None:
     print("\n  --preferred-resolution <RESOLUTION>")
     print("      Description:  Overrides the preferred video resolution for this run.")
     print("      Expected:     '1080', '720', '480', or '360'.")
+    print("\n  --preferred-resolution <RESOLUTION>")
+    print("      Description:  Overrides the preferred video resolution for this run.")
+    print("      Expected:     '1080', '720', '480', or '360'.")
     print("      Example:      python main.py --start-automation --preferred-resolution 720")
+
+    print("\n  --except <PATH_OR_NAME> [<PATH_OR_NAME> ...]")
+    print("      Description:  Excludes specific folder names or file paths starting from the target")
+    print("                    anime directory (e.g. --except others.txt, \"another one\").")
+    print("      Instructions: Excluded folders and files are skipped during scanning and processing.")
+    print("      Example:      python main.py --start-automation --except others.txt, \"another one\"")
 
     print("\n  --dry-run")
     print("      Description:  Simulates the entire process without writing or downloading files.")
@@ -176,6 +185,14 @@ def main():
     parser.add_argument("--start-automation-stream", action="store_true", help="Outputs real-time type-prepended JSON stream on stdout")
     parser.add_argument("--synchronize-posters", action="store_true", help="Scans anime folders and downloads missing poster.png cover images")
     parser.add_argument("--preferred-resolution", type=str, default=None, metavar="RES", help="Overrides preferred resolution ('1080', '720', '480', '360')")
+    parser.add_argument(
+        "--except",
+        dest="except_items",
+        nargs="*",
+        default=None,
+        metavar="PATH_OR_NAME",
+        help="Excludes specific folder names or file paths starting from target directory (e.g. --except others.txt, 'another one')"
+    )
     parser.add_argument("--dry-run", action="store_true", help="Simulates execution without downloading or modifying files")
     parser.add_argument("--single-cycle", action="store_true", help="Runs one pass and exits immediately")
     parser.add_argument("--maximum-downloads", type=int, default=None, metavar="NUMBER", help="Maximum number of episode downloads allowed in this run")
@@ -264,6 +281,15 @@ def main():
     if selected_res not in VALID_RESOLUTIONS:
         selected_res = PREFERRED_RESOLUTION
 
+    # Parse exceptions passed via --except
+    exceptions_list = []
+    if args.except_items:
+        for it in args.except_items:
+            for sub in str(it).split(","):
+                clean = sub.strip().strip("'\"").strip()
+                if clean:
+                    exceptions_list.append(clean)
+
     return run_pipeline(
         start_automation=is_auto,
         synchronize_posters=is_poster,
@@ -273,7 +299,8 @@ def main():
         maximum_downloads=args.maximum_downloads,
         preferred_resolution=selected_res,
         headful_browser=args.headful_browser,
-        verbose=args.verbose
+        verbose=args.verbose,
+        exceptions=exceptions_list if exceptions_list else None
     )
 
 if __name__ == "__main__":
