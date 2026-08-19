@@ -169,45 +169,97 @@ class AIHelper:
         # Default standard format
         return f"{anime_folder_name} - {episode_num:02d}{downloaded_ext}"
 
+    # Characters Windows forbids in folder/file names — these will be missing from the folder title
+    _WIN_FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
     def is_title_match(self, folder_title: str, candidate_title: str) -> bool:
         """
         Determines whether a local anime folder title and a search result candidate title
         refer to the exact same anime franchise and season.
-        Uses fast-path sanitized string comparison, falling back to local AI model deduction.
+
+        Handles Windows filesystem symbol-stripping: folder names cannot contain characters
+        like : * ? " < > | / \\ so those are dropped or replaced by spaces when the user
+        creates the folder. This means the folder name is a degraded version of the real title.
+
+        Fast-path:
+          1. Full normalized comparison (strip all symbols, collapse whitespace).
+          2. Season shorthand normalization (s2 <-> Season 2, 2nd Season <-> Season 2).
+          3. Windows symbol-aware subset check: strip Windows-forbidden chars from the
+             candidate and compare against the folder name with the same treatment.
+          4. Token subset check: every word in the folder name is present in the candidate.
+        Falls back to AI deduction when all fast-paths miss.
         """
         if not folder_title or not candidate_title:
             return False
 
-        # 1. Fast Path: Normalized exact comparison
-        norm_folder = re.sub(r'[^\w\s]', ' ', folder_title).strip().lower()
-        norm_cand = re.sub(r'[^\w\s]', ' ', candidate_title).strip().lower()
+        def _base_norm(s: str) -> str:
+            """Strip all punctuation/symbols, collapse whitespace, lowercase."""
+            return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', ' ', s)).strip().lower()
 
-        # Collapse whitespace
-        norm_folder = re.sub(r'\s+', ' ', norm_folder)
-        norm_cand = re.sub(r'\s+', ' ', norm_cand)
+        def _win_strip(s: str) -> str:
+            """Remove Windows-forbidden characters, then collapse extra whitespace."""
+            return re.sub(r'\s+', ' ', self._WIN_FORBIDDEN.sub(' ', s)).strip().lower()
+
+        # --- Fast Path 1: Full normalized exact match ---
+        norm_folder = _base_norm(folder_title)
+        norm_cand = _base_norm(candidate_title)
 
         if norm_folder == norm_cand:
             logger.debug(f"[Fast Match] '{folder_title}' == '{candidate_title}'")
             return True
 
-        # Normalize common season shorthand (e.g. "s2" -> "season 2", "3rd season" -> "season 3")
-        s_folder = re.sub(r'\bs(\d+)\b', r'season \1', norm_folder)
-        s_cand = re.sub(r'\bs(\d+)\b', r'season \1', norm_cand)
-        s_folder = re.sub(r'(\d+)(?:st|nd|rd|th)\s+season', r'season \1', s_folder)
-        s_cand = re.sub(r'(\d+)(?:st|nd|rd|th)\s+season', r'season \1', s_cand)
+        # --- Fast Path 2: Season shorthand normalization ---
+        def _season_norm(s: str) -> str:
+            s = re.sub(r'\bs(\d+)\b', r'season \1', s)
+            s = re.sub(r'(\d+)(?:st|nd|rd|th)\s+season', r'season \1', s)
+            return s
 
-        if s_folder == s_cand:
+        if _season_norm(norm_folder) == _season_norm(norm_cand):
             logger.debug(f"[Fast Season Match] '{folder_title}' == '{candidate_title}'")
             return True
 
-        # 2. AI Path: Consult local AI / Ollama for semantic deduction
+        # --- Fast Path 3: Windows symbol-aware comparison ---
+        # Strip Windows-forbidden chars from the candidate (simulating what Windows would produce)
+        win_folder = _win_strip(folder_title)
+        win_cand = _win_strip(candidate_title)
+
+        if win_folder == win_cand:
+            logger.debug(f"[Win-Strip Match] '{folder_title}' ~= '{candidate_title}' (symbol gap explained by Windows FS)")
+            return True
+
+        # Also apply season normalization after win-stripping
+        if _season_norm(win_folder) == _season_norm(win_cand):
+            logger.debug(f"[Win-Strip Season Match] '{folder_title}' ~= '{candidate_title}'")
+            return True
+
+        # --- Fast Path 4: Token subset check ---
+        # All words in the folder name should be present in the candidate
+        # (covers cases where the folder dropped symbols that separated words)
+        folder_tokens = set(norm_folder.split())
+        cand_tokens = set(norm_cand.split())
+        if folder_tokens and folder_tokens.issubset(cand_tokens):
+            # Only count as a match if the candidate isn't vastly longer (avoids false positives)
+            if len(cand_tokens) <= len(folder_tokens) + 4:
+                logger.debug(f"[Token Subset Match] '{folder_title}' tokens ⊆ '{candidate_title}'")
+                return True
+
+        # --- AI Path: Semantic deduction with explicit Windows context ---
         logger.debug(f"Titles differ. Consulting AI for match: '{folder_title}' vs '{candidate_title}'...")
         prompt = (
             f"You are an anime title comparator.\n"
-            f"Folder Title: \"{folder_title}\"\n"
+            f"Folder Title (local): \"{folder_title}\"\n"
             f"Search Result Title: \"{candidate_title}\"\n\n"
+            f"IMPORTANT CONTEXT: Windows does not allow the following characters in folder names: "
+            f": * ? \" < > | / \\ — so users are forced to drop or replace these symbols when "
+            f"creating the folder. This means the folder title may be a symbol-stripped version "
+            f"of the real anime title. For example:\n"
+            f"  Real title: \"Mecha-Ude: Mechanical Arms\" -> Folder: \"Mecha-Ude Mechanical Arms\"\n"
+            f"  Real title: \"Watari-kun's ****** Is About to Collapse\" -> Folder: \"Watari-kun's  Is About to Collapse\"\n\n"
             f"Do these two titles refer to the exact same anime series and season? "
-            f"Consider alternative English/Japanese titles, Roman numerals, and season abbreviations (e.g. 'S3' = 'Season 3'), but differentiate separate franchises (e.g. 'Granblue Fantasy' is NOT 'Grand Blue').\n"
+            f"Consider: alternative English/Japanese titles, Roman numerals, season abbreviations "
+            f"(e.g. 'S3' = 'Season 3'), and Windows symbol-stripping. "
+            f"Do NOT reject a match solely because the folder name is missing colons, asterisks, "
+            f"slashes, or other symbols that Windows forbids.\n"
             f"Return ONLY a JSON object: {{\"match\": true}} or {{\"match\": false}}."
         )
 
@@ -235,5 +287,6 @@ class AIHelper:
 
         # Default to False if AI is unreachable or unsure to prevent downloading incorrect anime
         return False
+
 
 

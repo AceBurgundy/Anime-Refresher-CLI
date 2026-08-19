@@ -337,10 +337,23 @@ class TestAnimeRefresherComponents(unittest.TestCase):
         self.assertTrue(ai.is_title_match("Classroom of the Elite 3rd Season", "Classroom of the Elite Season 3"))
         self.assertTrue(ai.is_title_match("365 Days to the Wedding: Kekkon", "365 Days to the Wedding; Kekkon"))
 
+        # Windows FS symbol-stripping: folder name is missing forbidden chars that are in the real title
+        # Colon dropped: "Mecha-Ude: Mechanical Arms" -> folder "Mecha-Ude Mechanical Arms"
+        self.assertTrue(ai.is_title_match("Mecha-Ude Mechanical Arms", "Mecha-Ude: Mechanical Arms"))
+        # Colon dropped: subtitle separator
+        self.assertTrue(ai.is_title_match("Re Zero Starting Life in Another World", "Re:Zero - Starting Life in Another World"))
+        # Asterisks dropped: "Watari-kun's ****** Is About to Collapse"
+        self.assertTrue(ai.is_title_match("Watari-kun's  Is About to Collapse", "Watari-kun's ****** Is About to Collapse"))
+        # Slash dropped: "Sword Art Online: Alicization - War of Underworld"
+        self.assertTrue(ai.is_title_match("Sword Art Online Alicization War of Underworld", "Sword Art Online: Alicization - War of Underworld"))
+        # Question mark dropped: "Is It Wrong to Try to Pick Up Girls in a Dungeon?"
+        self.assertTrue(ai.is_title_match("Is It Wrong to Try to Pick Up Girls in a Dungeon", "Is It Wrong to Try to Pick Up Girls in a Dungeon?"))
+
         # Distinct franchises without AI server running should return False (safe default)
         self.assertFalse(ai.is_title_match("Grandblue S3", "Granblue Fantasy: The Animation"))
         self.assertFalse(ai.is_title_match("Naruto Shippuden", "Bleach"))
         self.assertFalse(ai.is_title_match("", "Solo Leveling"))
+
 
     def test_closest_resolution_priority_routing(self):
         sm = StateManager(state_file=self.state_file)
