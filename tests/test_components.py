@@ -403,7 +403,7 @@ class TestAnimeRefresherComponents(unittest.TestCase):
         guard = SafetyGuard(snapshot_path=Path("nonexistent_snapshot.json"))
         guard.verify_write_safety(error_report_path)  # Should not raise
 
-    def test_local_scanner_exceptions(self):
+    def test_local_scanner_ignored(self):
         anime_dir = self.test_dir / "Anime Unwatched"
         anime_dir.mkdir(parents=True, exist_ok=True)
 
@@ -413,40 +413,41 @@ class TestAnimeRefresherComponents(unittest.TestCase):
         (s1 / "Solo Leveling - 01.mp4").write_bytes(b"vid1")
         (s1 / "Solo Leveling - 02.mp4").write_bytes(b"vid2")
 
-        # Folder 2: Excluded folder "another one"
+        # Folder 2: Ignored folder "another one"
         s2 = anime_dir / "another one"
         s2.mkdir()
         (s2 / "another one - 01.mp4").write_bytes(b"vid1")
 
-        # Folder 3: Folder with excluded file "others.txt" and "sample.mp4"
+        # Folder 3: Folder with ignored file "others.txt" and "sample.mp4"
         s3 = anime_dir / "Bleach"
         s3.mkdir()
         (s3 / "Bleach - 01.mp4").write_bytes(b"vid1")
         (s3 / "Bleach - 02.mp4").write_bytes(b"vid2")
-        (s3 / "sample.mp4").write_bytes(b"excluded_vid")
+        (s3 / "sample.mp4").write_bytes(b"ignored_vid")
         (s3 / "others.txt").write_bytes(b"txt")
 
         # Standalone file in root: others.txt
         (anime_dir / "others.txt").write_bytes(b"root text")
 
-        # Scanner with exceptions: ['others.txt, "another one"', 'sample.mp4']
-        exceptions = ['others.txt, "another one"', 'sample.mp4']
-        scanner = LocalScanner(target_dir=anime_dir, exceptions=exceptions)
+        # Scanner with ignored: ['others.txt, "another one"', 'sample.mp4']
+        ignored = ['others.txt, "another one"', 'sample.mp4']
+        scanner = LocalScanner(target_dir=anime_dir, ignored=ignored)
         scanned = scanner.scan_unwatched()
 
-        # "another one" must be completely excluded
+        # "another one" must be completely ignored
         names = {f.name for f in scanned}
         self.assertIn("Solo Leveling", names)
         self.assertIn("Bleach", names)
         self.assertNotIn("another one", names)
         self.assertEqual(len(scanned), 2)
 
-        # Bleach should only have 2 video files (sample.mp4 excluded)
+        # Bleach should only have 2 video files (sample.mp4 ignored)
         bleach_obj = next(f for f in scanned if f.name == "Bleach")
         self.assertEqual(len(bleach_obj.video_files), 2)
         bleach_file_names = {vf.name for vf in bleach_obj.video_files}
         self.assertNotIn("sample.mp4", bleach_file_names)
         self.assertNotIn("others.txt", bleach_file_names)
+
 
 if __name__ == "__main__":
     unittest.main()
