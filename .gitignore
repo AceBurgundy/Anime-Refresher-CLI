@@ -6,6 +6,7 @@ debug_screenshots/
 *.partial
 state.json
 anime_refresher.log
+exceptions.json
 .env
 models/*
 !models/.gitkeep

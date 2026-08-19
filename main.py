@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -99,9 +100,14 @@ def show_guide_menu() -> None:
 
     print("\n  --except <PATH_OR_NAME> [<PATH_OR_NAME> ...]")
     print("      Description:  Excludes specific folder names or file paths starting from the target")
-    print("                    anime directory (e.g. --except others.txt, \"another one\").")
-    print("      Instructions: Excluded folders and files are skipped during scanning and processing.")
-    print("      Example:      python main.py --start-automation --except others.txt, \"another one\"")
+    print("                    anime directory. Exclusions are saved to exceptions.json and")
+    print("                    automatically applied on every future automation run.")
+    print("      Standalone:   Use without --start-automation to save exclusions for later.")
+    print("      Clear:        Run --except with no arguments to reset all saved exclusions.")
+    print("      Example:      python main.py --except Others")
+    print("      Example:      python main.py --except Others, \"Another Folder\", someFile.txt")
+    print("      Example:      python main.py --except  (clears all saved exclusions)")
+
 
     print("\n  --dry-run")
     print("      Description:  Simulates the entire process without writing or downloading files.")
@@ -168,6 +174,24 @@ def show_guide_menu() -> None:
     print("      Example:      python main.py --remove-task-scheduler")
 
     print("\n" + "=" * 80 + "\n")
+
+
+EXCEPTIONS_FILE = PROJECT_DIR / "exceptions.json"
+
+def load_exceptions() -> list:
+    """Loads persisted exception list from exceptions.json. Returns empty list if not found."""
+    if EXCEPTIONS_FILE.exists():
+        try:
+            data = json.loads(EXCEPTIONS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x) for x in data if str(x).strip()]
+        except (json.JSONDecodeError, OSError):
+            pass
+    return []
+
+def save_exceptions(items: list) -> None:
+    """Persists exception list to exceptions.json."""
+    EXCEPTIONS_FILE.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
 
 def main():
     # If no arguments provided -> show full guide menu automatically
@@ -271,6 +295,8 @@ def main():
     is_stream = args.start_automation_stream
     is_auto = args.start_automation or is_stream
     is_poster = args.synchronize_posters
+    # Capture explicit user intent before the fallback (needed to detect standalone --except)
+    explicit_action = is_auto or is_poster
 
     # Default to running automation if neither is explicitly passed but other execution flags are
     if not is_auto and not is_poster:
@@ -281,14 +307,37 @@ def main():
     if selected_res not in VALID_RESOLUTIONS:
         selected_res = PREFERRED_RESOLUTION
 
-    # Parse exceptions passed via --except
-    exceptions_list = []
-    if args.except_items:
+    # Parse exceptions passed via --except (CLI)
+    cli_exceptions: list = []
+    if args.except_items is not None:
         for it in args.except_items:
             for sub in str(it).split(","):
                 clean = sub.strip().strip("'\"").strip()
                 if clean:
-                    exceptions_list.append(clean)
+                    cli_exceptions.append(clean)
+
+    # If --except is provided without any explicit action flag: persist and exit
+    if args.except_items is not None and not explicit_action:
+        merged = list(dict.fromkeys(cli_exceptions))  # dedupe, preserve order
+        save_exceptions(merged)
+        if merged:
+            print(f"[OK] Saved {len(merged)} exclusion(s) to exceptions.json:")
+            for entry in merged:
+                print(f"     - {entry}")
+        else:
+            # Empty --except clears the list
+            save_exceptions([])
+            print("[OK] Cleared all persisted exclusions (exceptions.json reset).")
+        return 0
+
+
+    # Load persisted exceptions and merge with CLI exceptions
+    persisted = load_exceptions()
+    all_exceptions = list(dict.fromkeys(persisted + cli_exceptions))  # dedupe, persisted first
+
+    # If CLI provided new exceptions alongside --start-automation, persist the merged result
+    if cli_exceptions:
+        save_exceptions(all_exceptions)
 
     return run_pipeline(
         start_automation=is_auto,
@@ -300,8 +349,9 @@ def main():
         preferred_resolution=selected_res,
         headful_browser=args.headful_browser,
         verbose=args.verbose,
-        exceptions=exceptions_list if exceptions_list else None
+        exceptions=all_exceptions if all_exceptions else None
     )
+
 
 if __name__ == "__main__":
     sys.exit(main())
