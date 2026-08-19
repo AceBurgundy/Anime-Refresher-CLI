@@ -18,6 +18,9 @@ from constants import (
     DEFAULT_PREFERRED_RESOLUTION,
     VALID_RESOLUTIONS,
     RESOLUTION_PRIORITY_MAP,
+    DEFAULT_FOLDER_AS_TITLE,
+    DATABASE_FILENAME,
+    ERRORS_HTML_FILENAME,
     ERROR_REPORT_FILENAME,
     DEFAULT_SCHEDULE_TIMES,
     DEFAULT_MIRRORS,
@@ -25,12 +28,17 @@ from constants import (
     FALLBACK_MAX_RETRIES as CONST_FALLBACK_RETRIES,
     REQUEST_DELAY_SECONDS as CONST_REQUEST_DELAY,
 )
+from core.database import DatabaseManager
 
 # Base project directory
 PROJECT_DIR = Path(__file__).resolve().parent
 
 # Load .env file
 load_dotenv(PROJECT_DIR / ".env")
+
+# Database instance & auto-migration
+DATABASE_PATH = PROJECT_DIR / DATABASE_FILENAME
+db_manager = DatabaseManager(DATABASE_PATH)
 
 # Models directory
 MODELS_DIR = PROJECT_DIR / "models"
@@ -54,8 +62,8 @@ _raw_res = os.getenv("PREFERRED_RESOLUTION", DEFAULT_PREFERRED_RESOLUTION).strip
 PREFERRED_RESOLUTION = _raw_res if _raw_res in VALID_RESOLUTIONS else DEFAULT_PREFERRED_RESOLUTION
 
 # Error report file path
-ERROR_REPORT_PATH = TARGET_DIR / ERROR_REPORT_FILENAME
-
+ERRORS_HTML_PATH = TARGET_DIR / ERRORS_HTML_FILENAME
+ERROR_REPORT_PATH = ERRORS_HTML_PATH
 
 # Poster configuration
 DOWNLOAD_POSTERS = os.getenv("DOWNLOAD_POSTERS", "true").lower() in ("true", "1", "yes")
@@ -87,9 +95,14 @@ REQUEST_DELAY_SECONDS = int(os.getenv("REQUEST_DELAY_SECONDS", str(CONST_REQUEST
 HEADLESS = os.getenv("HEADLESS", "true").lower() in ("true", "1", "yes")
 BROWSER_TYPE = os.getenv("BROWSER_TYPE", "firefox").lower()
 
-# State & Log files
+# Legacy files (for auto-migration) & Log files
 STATE_FILE = PROJECT_DIR / "state.json"
+IGNORED_FILE = PROJECT_DIR / "ignored.json"
 LOG_FILE = PROJECT_DIR / "anime_refresher.log"
+
+# Migrate legacy state.json and ignored.json if they exist
+db_manager.migrate_legacy_files_if_needed(state_file=STATE_FILE, ignored_file=IGNORED_FILE)
+
 
 def setup_logging(verbose: bool = False, stream_events: bool = False) -> logging.Logger:
     """Configures rotating/standard file logger and console logger."""

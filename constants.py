@@ -35,7 +35,11 @@ RESOLUTION_PRIORITY_MAP = {
     "360": ["360p", "480p", "720p", "1080p"],
 }
 
-ERROR_REPORT_FILENAME = "error.txt"
+DEFAULT_FOLDER_AS_TITLE = True
+
+DATABASE_FILENAME = "anime_refresher.db"
+ERRORS_HTML_FILENAME = "errors.html"
+ERROR_REPORT_FILENAME = "errors.html"
 
 DEFAULT_SCHEDULE_TIMES = ["06:00", "12:00", "22:00"]
 DEFAULT_MIRRORS = [

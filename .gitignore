@@ -7,6 +7,10 @@ debug_screenshots/
 state.json
 anime_refresher.log
 ignored.json
+*.db
+anime_refresher.db
+errors.html
+error.txt
 .env
 models/*
 !models/.gitkeep
