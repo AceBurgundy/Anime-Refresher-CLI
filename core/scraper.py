@@ -38,7 +38,9 @@ from constants import (
     VALID_RESOLUTIONS,
     RESOLUTION_PRIORITY_MAP,
 )
+from core.ai_helper import AIHelper
 from core.state_manager import StateManager
+
 
 logger = logging.getLogger("anime_refresher.scraper")
 
@@ -66,10 +68,12 @@ class AnimepaheScraper:
         self.audio_preference = audio_preference.lower()
         self.preferred_resolution = preferred_resolution.lower().rstrip("p")
         self.active_base_url = self.base_urls[0]
+        self.ai_helper = AIHelper()
         self.profile_dir = PROJECT_DIR / ".browser_profile"
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.debug_dir = PROJECT_DIR / "debug_screenshots"
         self.debug_dir.mkdir(parents=True, exist_ok=True)
+
         
         self.camoufox_cm = None
 
@@ -371,10 +375,60 @@ class AnimepaheScraper:
             logger.debug(f"Fuzzy match: '{web_title}' -> '{best_match}' (score: {best_score}/100)")
         return best_match
 
+    async def _execute_single_search_api_call(self, page: Page, query_str: str) -> List[Dict[str, Any]]:
+        """Executes a single search API request against Animepahe via browser page evaluate."""
+        try:
+            results = await asyncio.wait_for(
+                page.evaluate('''async (queryTitle) => {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 8000);
+                    try {
+                        const res = await fetch('/api?m=search&q=' + encodeURIComponent(queryTitle), {
+                            signal: controller.signal,
+                            headers: { 'Accept': 'application/json' }
+                        });
+                        clearTimeout(timeoutId);
+                        if (res.ok) {
+                            const json = await res.json();
+                            return json.data || [];
+                        }
+                    } catch (e) {
+                        clearTimeout(timeoutId);
+                    }
+                    return [];
+                }''', query_str),
+                timeout=12.0
+            )
+            return results or []
+        except Exception as e:
+            logger.debug(f"Search API error for '{query_str}': {e}")
+            return []
+
+    async def _resolve_jikan_romaji_alias(self, english_title: str) -> Optional[str]:
+        """Queries the free public Jikan/MAL API to resolve an English title to official Romaji title."""
+        try:
+            url = f"https://api.jikan.moe/v4/anime?q={urllib.parse.quote(english_title)}&limit=1"
+            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                res = await client.get(url)
+                if res.status_code == 200:
+                    data = res.json().get("data", [])
+                    if data:
+                        top = data[0]
+                        romaji = top.get("title") or top.get("title_japanese")
+                        if romaji and romaji.lower() != english_title.lower():
+                            logger.info(f"[Alias Bridge] Resolved '{english_title}' -> Romaji: '{romaji}'")
+                            return romaji
+        except Exception as e:
+            logger.debug(f"Jikan alias resolution unavailable: {e}")
+        return None
+
     async def search_anime_title(self, title: str) -> List[Dict[str, Any]]:
         """
-        Queries Animepahe's internal search API for the given anime title.
-        Returns a list of search result items with session, title, episodes, poster, status, etc.
+        Queries Animepahe's internal search API using a multi-tier progressive query strategy:
+        1. Full cleaned title.
+        2. Base franchise title (stripped of Roman numerals, Season X, arc subtitles).
+        3. Significant keyword pruning (stopwords removed).
+        4. Public metadata alias bridge (Jikan Romaji resolution).
         """
         page = await self._create_page()
         try:
@@ -398,43 +452,52 @@ class AnimepaheScraper:
                 except Exception as ne:
                     logger.debug(f"Pre-search navigation to {self.active_base_url} encountered: {ne}")
 
-            results = await asyncio.wait_for(
-                page.evaluate('''async (queryTitle) => {
-                    const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(), 8000);
-                    try {
-                        const res = await fetch('/api?m=search&q=' + encodeURIComponent(queryTitle), {
-                            signal: controller.signal,
-                            headers: { 'Accept': 'application/json' }
-                        });
-                        clearTimeout(timeoutId);
-                        if (res.ok) {
-                            const json = await res.json();
-                            return json.data || [];
-                        }
-                    } catch (e) {
-                        clearTimeout(timeoutId);
-                    }
-                    return [];
-                }''', title),
-                timeout=12.0
-            )
-            return results or []
-        except Exception as e:
-            logger.error(f"Error executing search query for '{title}': {e}")
-            return []
+            # Tier 1 - 3: Progressive decomposed queries
+            queries = self.ai_helper.decompose_search_queries(title)
+            for idx, q in enumerate(queries, start=1):
+                logger.debug(f"[Search Tier {idx}] Querying Animepahe: '{q}'")
+                results = await self._execute_single_search_api_call(page, q)
+                if results:
+                    logger.debug(f"[Search Tier {idx}] Found {len(results)} candidate(s) for query: '{q}'")
+                    return results
 
+            # Tier 4: Jikan public open alias bridge
+            romaji_alias = await self._resolve_jikan_romaji_alias(title)
+            if romaji_alias:
+                logger.debug(f"[Search Tier 4] Querying Animepahe with Romaji alias: '{romaji_alias}'")
+                results = await self._execute_single_search_api_call(page, romaji_alias)
+                if results:
+                    return results
+
+            logger.debug(f"All progressive search tiers yielded 0 results for '{title}'")
+            return []
+        except Exception as e:
+            logger.error(f"Error executing search queries for '{title}': {e}")
+            return []
 
     async def fetch_poster_for_anime(
         self,
-        anime_session_or_id: str,
-        title: str = ""
-
+        anime_session_or_id: str = "",
+        title: str = "",
+        poster_url: Optional[str] = None
     ) -> Optional[bytes]:
         """
-        Navigates to anime overview page or searches for anime, extracts .anime-poster,
-        and downloads the high-res poster image bytes.
+        Downloads high-resolution anime poster image bytes.
+        If poster_url is provided directly from search metadata, downloads it immediately.
+        Otherwise navigates to the anime overview page to extract and download the poster.
         """
+        # Fast-path: Direct poster download from URL
+        if poster_url:
+            try:
+                full_url = urljoin(self.active_base_url, poster_url)
+                logger.info(f"Downloading poster artwork from metadata URL: {full_url}")
+                async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                    res = await client.get(full_url)
+                    if res.status_code == 200 and len(res.content) > 1000:
+                        return res.content
+            except Exception as e:
+                logger.debug(f"Direct poster download failed: {e}")
+
         page = await self._create_page()
         try:
             target_url = None
@@ -442,15 +505,9 @@ class AnimepaheScraper:
                 target_url = urljoin(self.active_base_url, f"/anime/{anime_session_or_id}")
             elif title:
                 # Search via search API
-                search_res = await page.evaluate(f'''async () => {{
-                    try {{
-                        const res = await fetch('/api?m=search&q={title}');
-                        if (res.ok) return await res.json();
-                    }} catch (e) {{}}
-                    return null;
-                }}''')
-                if search_res and search_res.get("data"):
-                    session = search_res["data"][0].get("session", "")
+                search_results = await self.search_anime_title(title)
+                if search_results:
+                    session = search_results[0].get("session", "")
                     if session:
                         target_url = urljoin(self.active_base_url, f"/anime/{session}")
 
@@ -458,13 +515,13 @@ class AnimepaheScraper:
                 logger.warning(f"Could not determine anime URL to fetch poster for '{title}'")
                 return None
 
-            logger.info(f"Fetching poster artwork for '{title or anime_session_or_id}': {target_url}")
+            logger.info(f"Fetching poster artwork from overview page: {target_url}")
             await page.goto(target_url, wait_until="commit", timeout=25000)
             await self._handle_cloudflare_if_present(page, max_wait=30)
             await self.jitter(1.0, 1.5)
 
             # Extract poster URL from .anime-poster a, .anime-poster img
-            poster_url = await page.evaluate('''() => {
+            extracted_poster_url = await page.evaluate('''() => {
                 const posterContainer = document.querySelector('.anime-poster');
                 if (posterContainer) {
                     const a = posterContainer.querySelector('a');
@@ -481,11 +538,11 @@ class AnimepaheScraper:
                 return null;
             }''')
 
-            if not poster_url:
+            if not extracted_poster_url:
                 logger.warning(f"No poster URL found in DOM for '{title}' at {target_url}")
                 return None
 
-            full_poster_url = urljoin(self.active_base_url, poster_url)
+            full_poster_url = urljoin(self.active_base_url, extracted_poster_url)
             logger.info(f"Downloading poster image: {full_poster_url}")
 
             # Download poster image bytes using browser context cookies
@@ -531,6 +588,7 @@ class AnimepaheScraper:
         except Exception as e:
             logger.error(f"Error fetching poster for '{title}': {e}")
             return None
+
 
     def _select_preferred_source(
         self,

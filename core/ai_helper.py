@@ -103,6 +103,28 @@ class AIHelper:
 
         return episodes
 
+    def format_folder_indexed_filename(
+        self,
+        anime_folder_name: str,
+        episode_num: int,
+        downloaded_ext: str = ".mp4",
+        existing_filenames: Optional[List[str]] = None
+    ) -> str:
+        """
+        Formats filename strictly using the template: '<Anime folder name> <index>.<format>'
+        Determines digit padding (01 vs 001) from existing files or defaults to 2 digits.
+        """
+        digits = 2
+        if existing_filenames:
+            for fname in existing_filenames:
+                m = re.search(r'(?:^|[\s_.-])(\d{2,4})(?:v\d)?(?:\.[\w\d]+)?$', Path(fname).stem)
+                if m:
+                    digits = max(digits, len(m.group(1)))
+                    break
+
+        formatted_ep = f"{episode_num:0{digits}d}"
+        return f"{anime_folder_name} {formatted_ep}{downloaded_ext}"
+
     def format_sequential_filename(
         self,
         anime_folder_name: str,
@@ -171,6 +193,136 @@ class AIHelper:
 
     # Characters Windows forbids in folder/file names — these will be missing from the folder title
     _WIN_FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+    # Stopwords for keyword pruning in Tier 3 search
+    _STOPWORDS = {"the", "a", "an", "of", "in", "to", "is", "for", "and", "with", "on", "at", "by", "from", "about"}
+
+    # Roman numeral mapping
+    _ROMAN_MAP = {
+        "x": "10", "ix": "9", "viii": "8", "vii": "7", "vi": "6",
+        "v": "5", "iv": "4", "iii": "3", "ii": "2", "i": "1"
+    }
+
+    def decompose_search_queries(self, folder_title: str) -> List[str]:
+        """
+        Generates progressive fallback search queries for Animepahe:
+        1. Full cleaned title.
+        2. Base franchise title (stripped of Roman numerals, Season X, Part X, arc suffixes).
+        3. Significant keyword pruning (stopwords removed).
+        """
+        queries = []
+        clean = self._WIN_FORBIDDEN.sub(' ', folder_title).strip()
+        clean = re.sub(r'\s+', ' ', clean)
+        if clean:
+            queries.append(clean)
+
+        # Base franchise title: strip trailing season tags, Roman numerals, and subtitle parts
+        # e.g. "Is It Wrong to Try to Pick Up Girls in a Dungeon IV" -> "Is It Wrong to Try to Pick Up Girls in a Dungeon"
+        base = re.sub(r'\s+(?:season\s+\d+|s\d+|\d+(?:st|nd|rd|th)\s+season|part\s+\d+|cour\s+\d+)\b', '', clean, flags=re.IGNORECASE)
+        base = re.sub(r'\s+(?:x|ix|viii|vii|vi|v|iv|iii|ii|i)\b\s*$', '', base, flags=re.IGNORECASE)
+        base = re.sub(r'[:\-–—]\s*.*$', '', base).strip()
+        base = re.sub(r'\s+', ' ', base)
+
+        if base and base.lower() not in [q.lower() for q in queries]:
+            queries.append(base)
+
+        # Keyword pruning: extract top distinctive keywords
+        tokens = [w for w in re.split(r'[\s_\-]+', clean) if w.lower() not in self._STOPWORDS and len(w) > 1]
+        if len(tokens) >= 2:
+            kw_query = " ".join(tokens[:5])
+            if kw_query.lower() not in [q.lower() for q in queries]:
+                queries.append(kw_query)
+
+        return queries
+
+    def calculate_title_similarity(self, folder_title: str, candidate_title: str) -> float:
+        """
+        Calculates a confidence similarity score (0.0 to 1.0) between a folder title and a candidate title.
+        Accounts for Windows symbol stripping, Roman numerals, and season normalization.
+        """
+        if not folder_title or not candidate_title:
+            return 0.0
+
+        def _norm(s: str) -> str:
+            s = self._WIN_FORBIDDEN.sub(' ', s).lower()
+            s = re.sub(r'[^\w\s]', ' ', s)
+            # Normalize Roman numerals to arabic numbers
+            for r_num, arab in self._ROMAN_MAP.items():
+                s = re.sub(rf'\b{r_num}\b', arab, s)
+            s = re.sub(r'\bs(\d+)\b', r'season \1', s)
+            s = re.sub(r'(\d+)(?:st|nd|rd|th)\s+season', r'season \1', s)
+            return re.sub(r'\s+', ' ', s).strip()
+
+        norm_f = _norm(folder_title)
+        norm_c = _norm(candidate_title)
+
+        # Exact normalized match
+        if norm_f == norm_c:
+            return 1.0
+
+        # One is full prefix or subset of other
+        if norm_f in norm_c or norm_c in norm_f:
+            ratio = min(len(norm_f), len(norm_c)) / max(len(norm_f), len(norm_c))
+            if ratio >= 0.7:
+                return 0.95
+            return 0.85
+
+        # Token Jaccard & overlap
+        f_tokens = set(norm_f.split())
+        c_tokens = set(norm_c.split())
+        if not f_tokens or not c_tokens:
+            return 0.0
+
+        intersection = f_tokens.intersection(c_tokens)
+        union = f_tokens.union(c_tokens)
+        jaccard = len(intersection) / len(union)
+
+        # Check if all folder tokens are in candidate
+        if f_tokens.issubset(c_tokens):
+            return 0.90 + 0.08 * (len(f_tokens) / len(c_tokens))
+
+        # Check sequence matcher ratio
+        from difflib import SequenceMatcher
+        seq_ratio = SequenceMatcher(None, norm_f, norm_c).ratio()
+
+        # Weighted combination of sequence matcher and token overlap
+        combined = 0.6 * seq_ratio + 0.4 * jaccard
+        return round(combined, 3)
+
+    def rank_and_score_candidates(
+        self,
+        folder_title: str,
+        candidates: List[Dict[str, Any]],
+        threshold: float = 0.75
+    ) -> Tuple[Optional[Dict[str, Any]], float, Optional[Dict[str, Any]], float]:
+        """
+        Evaluates and scores all candidates from Animepahe search results.
+        Returns: (best_matched_candidate, best_score, closest_candidate, closest_score)
+        """
+        if not candidates:
+            return None, 0.0, None, 0.0
+
+        scored_candidates = []
+        for cand in candidates:
+            cand_title = cand.get("title", "")
+            if not cand_title:
+                continue
+            score = self.calculate_title_similarity(folder_title, cand_title)
+            scored_candidates.append((cand, score))
+
+        if not scored_candidates:
+            return None, 0.0, None, 0.0
+
+        scored_candidates.sort(key=lambda x: x[1], reverse=True)
+        closest_cand, closest_score = scored_candidates[0]
+
+        if closest_score >= threshold:
+            logger.debug(f"Candidate match found for '{folder_title}': '{closest_cand.get('title')}' (Score: {closest_score})")
+            return closest_cand, closest_score, closest_cand, closest_score
+
+        logger.debug(f"Closest candidate for '{folder_title}' was '{closest_cand.get('title')}' (Score: {closest_score} < threshold {threshold})")
+        return None, 0.0, closest_cand, closest_score
+
 
     def is_title_match(self, folder_title: str, candidate_title: str) -> bool:
         """
