@@ -9,12 +9,15 @@ from PIL import Image
 
 from core.state_manager import StateManager
 from core.ai_helper import AIHelper
+from core.database import DatabaseManager
+from core.reporter import ErrorReporter
 from core.scanner import LocalScanner, AnimeFolder
 from core.downloader import ResilientDownloader
 from core.scraper import AnimepaheScraper
 from core.poster_manager import PosterManager
 from core.model_manager import ModelManager
 from core.safety import SafetyGuard, SafetyViolationError
+
 
 class TestAnimeRefresherComponents(unittest.TestCase):
     def setUp(self):
@@ -461,7 +464,129 @@ class TestAnimeRefresherComponents(unittest.TestCase):
         self.assertNotIn("sample.mp4", bleach_file_names)
         self.assertNotIn("others.txt", bleach_file_names)
 
+    def test_database_manager_crud_and_migration(self):
+        db_file = self.test_dir / "test_refresher.db"
+        db = DatabaseManager(db_file)
+
+        # 1. Settings
+        db.set_setting("test_key", "test_val")
+        self.assertEqual(db.get_setting("test_key"), "test_val")
+        db.set_bool_setting("folder_as_title", True)
+        self.assertTrue(db.get_bool_setting("folder_as_title"))
+        db.set_bool_setting("folder_as_title", False)
+        self.assertFalse(db.get_bool_setting("folder_as_title"))
+
+        # 2. Ignored items
+        db.add_ignored_items(["Others", "another folder", "clip.mp4"])
+        items = db.get_ignored_items()
+        self.assertIn("Others", items)
+        self.assertIn("another folder", items)
+        self.assertIn("clip.mp4", items)
+
+        removed = db.remove_ignored_items(["others", "nonexistent"])
+        self.assertEqual(removed, ["Others"])
+        self.assertNotIn("Others", db.get_ignored_items())
+
+        db.clear_ignored_items()
+        self.assertEqual(len(db.get_ignored_items()), 0)
+
+        # 3. Series upsert & mapping cache
+        folder_p = self.test_dir / "Solo Leveling"
+        series_id = db.upsert_series(
+            folder_path=folder_p,
+            folder_name="Solo Leveling",
+            site_title="Solo Leveling",
+            site_session="a8f9c12345",
+            poster_url="https://animepahe.pw/posters/solo.jpg"
+        )
+        self.assertIsInstance(series_id, int)
+        rec = db.get_series_by_folder_path(folder_p)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["site_session"], "a8f9c12345")
+        self.assertEqual(rec["site_title"], "Solo Leveling")
+
+        # 4. Downloaded episodes
+        db.record_downloaded_episode(series_id, 1, "Solo Leveling 01.mp4", "1080p", "sub")
+        db.record_downloaded_episode(series_id, 2, "Solo Leveling 02.mp4", "1080p", "sub")
+        eps = db.get_downloaded_episodes_for_series(series_id)
+        self.assertEqual(eps, {1, 2})
+        self.assertTrue(db.is_episode_downloaded(series_id, 1))
+        self.assertFalse(db.is_episode_downloaded(series_id, 3))
+
+        # 5. History
+        db.record_run_history(downloaded_count=2, error_count=0, notes="Test Run")
+        # Check history recorded without exception
+
+    def test_ai_helper_folder_indexed_filename(self):
+        ai = AIHelper()
+        # Default 2-digit padding
+        name1 = ai.format_folder_indexed_filename("Solo Leveling", 1)
+        self.assertEqual(name1, "Solo Leveling 01.mp4")
+        name12 = ai.format_folder_indexed_filename("Solo Leveling", 12)
+        self.assertEqual(name12, "Solo Leveling 12.mp4")
+
+        # 3-digit padding when existing files have 3 digits
+        existing_3 = ["One Piece 001.mp4", "One Piece 002.mp4"]
+        name_3 = ai.format_folder_indexed_filename("One Piece", 5, existing_filenames=existing_3)
+        self.assertEqual(name_3, "One Piece 005.mp4")
+
+    def test_ai_helper_decompose_queries_and_candidate_ranking(self):
+        ai = AIHelper()
+        
+        # Test DanMachi IV query decomposition
+        queries = ai.decompose_search_queries("Is It Wrong to Try to Pick Up Girls in a Dungeon IV")
+        self.assertIn("Is It Wrong to Try to Pick Up Girls in a Dungeon IV", queries)
+        self.assertIn("Is It Wrong to Try to Pick Up Girls in a Dungeon", queries)
+
+        # Test candidate ranking with multiple search results
+        # User folder: "Trapped in a Dating Sim The World of Otome Games is Tough for Mobs 2"
+        # Candidate 1: "Trapped in a Dating Sim: The World of Otome Games is Tough for Mobs" (Season 1)
+        # Candidate 2: "Trapped in a Dating Sim: The World of Otome Games is Tough for Mobs 2nd Season" (Season 2)
+        # Candidate 3: "Dating Sim Something Else"
+        candidates = [
+            {"title": "Trapped in a Dating Sim: The World of Otome Games is Tough for Mobs", "session": "s1_session"},
+            {"title": "Trapped in a Dating Sim: The World of Otome Games is Tough for Mobs 2nd Season", "session": "s2_session"},
+            {"title": "Dating Sim Something Else", "session": "s3_session"}
+        ]
+        best_cand, best_score, _, _ = ai.rank_and_score_candidates(
+            folder_title="Trapped in a Dating Sim The World of Otome Games is Tough for Mobs 2",
+            candidates=candidates,
+            threshold=0.75
+        )
+        self.assertIsNotNone(best_cand)
+        self.assertEqual(best_cand["session"], "s2_session")
+        self.assertGreaterEqual(best_score, 0.85)
+
+    def test_error_reporter_html_generation(self):
+        reporter = ErrorReporter()
+        self.assertFalse(reporter.has_errors())
+
+        reporter.add_title_mismatch_error(
+            folder_name="DanMachi IV",
+            search_query="DanMachi IV",
+            closest_candidate="Dungeon ni Deai IV",
+            similarity_score=0.92
+        )
+        reporter.add_generic_error(
+            folder_name="Broken Anime",
+            error_type="download_failed",
+            message="Connection closed by peer"
+        )
+        self.assertTrue(reporter.has_errors())
+
+        html_path = self.test_dir / "errors.html"
+        success = reporter.write_html_report(html_path)
+        self.assertTrue(success)
+        self.assertTrue(html_path.exists())
+
+        html_content = html_path.read_text(encoding="utf-8")
+        self.assertIn("DanMachi IV", html_content)
+        self.assertIn("Dungeon ni Deai IV", html_content)
+        self.assertIn("Broken Anime", html_content)
+        self.assertIn("ERRORS_DATA", html_content)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
