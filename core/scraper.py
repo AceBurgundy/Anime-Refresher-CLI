@@ -375,10 +375,41 @@ class AnimepaheScraper:
             logger.debug(f"Fuzzy match: '{web_title}' -> '{best_match}' (score: {best_score}/100)")
         return best_match
 
+    async def _ensure_on_mirror(self, page: Page) -> bool:
+        """Ensures the page is currently navigated to the active Animepahe mirror with Cloudflare cleared."""
+        try:
+            current_url = page.url or ""
+            current_title = ""
+            try:
+                current_title = await page.title()
+            except Exception:
+                pass
+
+            needs_nav = (
+                not current_url
+                or current_url == "about:blank"
+                or not current_url.startswith(self.active_base_url)
+                or "__cf_chl" in current_url
+                or "Loading" in current_title
+                or "Just a moment" in current_title
+                or "Attention Required" in current_title
+            )
+
+            if needs_nav:
+                logger.debug(f"Ensuring page is on active mirror ({self.active_base_url}), currently at '{current_url}'")
+                await page.goto(self.active_base_url, wait_until="commit", timeout=20000)
+                passed = await self._handle_cloudflare_if_present(page, max_wait=25)
+                return passed
+            return True
+        except Exception as e:
+            logger.debug(f"Error ensuring mirror navigation: {e}")
+            return False
+
     async def _execute_single_search_api_call(self, page: Page, query_str: str) -> List[Dict[str, Any]]:
         """Executes a single search API request against Animepahe via browser page evaluate."""
         try:
-            results = await asyncio.wait_for(
+            await self._ensure_on_mirror(page)
+            eval_result = await asyncio.wait_for(
                 page.evaluate('''async (queryTitle) => {
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), 8000);
@@ -390,16 +421,32 @@ class AnimepaheScraper:
                         clearTimeout(timeoutId);
                         if (res.ok) {
                             const json = await res.json();
-                            return json.data || [];
+                            return { status: res.status, data: json.data || [] };
                         }
+                        return { status: res.status, error: 'HTTP ' + res.status };
                     } catch (e) {
                         clearTimeout(timeoutId);
+                        return { status: 0, error: e.toString() };
                     }
-                    return [];
                 }''', query_str),
                 timeout=12.0
             )
-            return results or []
+
+            if isinstance(eval_result, dict):
+                status = eval_result.get("status", 0)
+                if status in (403, 503, 520):
+                    logger.warning(f"Search API returned status {status} (Cloudflare challenge suspected). Waiting for clearance...")
+                    passed = await self._handle_cloudflare_if_present(page, max_wait=20)
+                    if passed:
+                        return await self._execute_single_search_api_call(page, query_str)
+                data = eval_result.get("data")
+                if data is not None:
+                    return data
+                if eval_result.get("error"):
+                    logger.debug(f"Search API returned error for '{query_str}': {eval_result.get('error')}")
+            elif isinstance(eval_result, list):
+                return eval_result
+            return []
         except Exception as e:
             logger.debug(f"Search API error for '{query_str}': {e}")
             return []
@@ -432,25 +479,7 @@ class AnimepaheScraper:
         """
         page = await self._create_page()
         try:
-            current_url = page.url or ""
-            current_title = ""
-            try:
-                current_title = await page.title()
-            except Exception:
-                pass
-
-            if (
-                not current_url
-                or current_url == "about:blank"
-                or "__cf_chl" in current_url
-                or "Loading" in current_title
-                or "Just a moment" in current_title
-            ):
-                try:
-                    await page.goto(self.active_base_url, wait_until="commit", timeout=15000)
-                    await self._handle_cloudflare_if_present(page, max_wait=15)
-                except Exception as ne:
-                    logger.debug(f"Pre-search navigation to {self.active_base_url} encountered: {ne}")
+            await self._ensure_on_mirror(page)
 
             # Tier 1 - 3: Progressive decomposed queries
             queries = self.ai_helper.decompose_search_queries(title)
