@@ -1,5 +1,4 @@
 import argparse
-import json
 import os
 import subprocess
 import sys
@@ -14,6 +13,8 @@ from config import (
     MODEL_URL,
     SCHEDULE_TIMES,
     BASE_URLS,
+    DATABASE_PATH,
+    db_manager,
 )
 from constants import VALID_AUDIO_PREFERENCES, VALID_RESOLUTIONS
 from core.model_manager import model_manager
@@ -52,12 +53,18 @@ def show_guide_menu() -> None:
     """Displays the comprehensive interactive terminal guide and active configuration menu."""
     model_status = "[OK] Installed" if model_manager.is_model_present() else "[!] Missing (Run --download-model)"
     model_size = f"{model_manager.get_model_size_mb()} MB" if model_manager.is_model_present() else "0 MB"
+    folder_as_title = db_manager.get_bool_setting("folder_as_title", default=True)
+    folder_template_str = "ENABLED (<Folder Name> <01>.<ext>)" if folder_as_title else "DISABLED (Sequential / AI)"
+    ignored_count = len(db_manager.get_ignored_items())
 
     print("=" * 80)
     print("                    ANIME REFRESHER - CLI COMMAND GUIDE")
     print("=" * 80)
-    print("CURRENT ACTIVE SETTINGS (.env):")
+    print("CURRENT ACTIVE SETTINGS:")
     print(f"  Target Anime Directory:     {TARGET_DIR}")
+    print(f"  SQLite Database:            {DATABASE_PATH.name} (Active)")
+    print(f"  Filename Indexing:          {folder_template_str}")
+    print(f"  Ignored Items:              {ignored_count} item(s)")
     print(f"  Audio Preference:           {AUDIO_PREFERENCE.upper()} (sub, dub, sub_strict, dub_strict)")
     print(f"  Preferred Resolution:       {PREFERRED_RESOLUTION}p ({', '.join(VALID_RESOLUTIONS)})")
     print(f"  AI Model File:              {MODEL_PATH.name} ({model_size}) -> {model_status}")
@@ -67,14 +74,14 @@ def show_guide_menu() -> None:
     print("=" * 80)
     print("\nHOW TO USE:")
     print("  Run this script with one or more full command-line arguments to execute actions.")
-    print("  Example: python main.py --start-automation --synchronize-posters")
+    print("  Example: python main.py --start-automation")
     print("\n" + "-" * 80)
     print("1. EXECUTION & AUTOMATION COMMANDS:")
     print("-" * 80)
     
     print("\n  --start-automation")
-    print("      Description:  Searches Animepahe for all local series folders, verifies titles via AI,")
-    print("                    and downloads all missing episodes matching your audio/resolution rules.")
+    print("      Description:  Searches Animepahe per-series, verifies titles, synchronizes poster")
+    print("                    artwork, and downloads all missing episodes matching your quality rules.")
     print("      Instructions: Use for standard episode syncing.")
     print("      Example:      python main.py --start-automation")
 
@@ -84,15 +91,6 @@ def show_guide_menu() -> None:
     print("      Instructions: Captures live download percentages, byte counts, and failure logs.")
     print("      Example:      python main.py --start-automation-stream")
 
-    print("\n  --synchronize-posters")
-    print("      Description:  Scans all anime folders in your target directory and downloads missing")
-    print("                    'poster.png' artwork from Animepahe, converting them via Pillow.")
-    print("      Instructions: Run to ensure every series folder has official cover art.")
-    print("      Example:      python main.py --synchronize-posters")
-
-    print("\n  --preferred-resolution <RESOLUTION>")
-    print("      Description:  Overrides the preferred video resolution for this run.")
-    print("      Expected:     '1080', '720', '480', or '360'.")
     print("\n  --preferred-resolution <RESOLUTION>")
     print("      Description:  Overrides the preferred video resolution for this run.")
     print("      Expected:     '1080', '720', '480', or '360'.")
@@ -101,8 +99,7 @@ def show_guide_menu() -> None:
     print("\n  --ignore <FOLDER_OR_FILE> [<FOLDER_OR_FILE> ...]")
     print("      Description:  Adds folder names or file paths to the ignore list. Ignored items are")
     print("                    completely skipped during automation — they are never deleted, renamed,")
-    print("                    or modified. The list is saved to ignored.json and applied automatically")
-    print("                    on every future automation run.")
+    print("                    or modified. The list is stored in SQLite and applied on every run.")
     print("      Standalone:   Use without --start-automation to update the ignore list for next run.")
     print("      Example:      python main.py --ignore Others")
     print("      Example:      python main.py --ignore Others \"Another Folder\" someFile.txt")
@@ -119,7 +116,6 @@ def show_guide_menu() -> None:
     print("\n  --reset-ignored")
     print("      Description:  Clears all entries from the ignore list.")
     print("      Example:      python main.py --reset-ignored")
-
 
     print("\n  --dry-run")
     print("      Description:  Simulates the entire process without writing or downloading files.")
@@ -149,6 +145,14 @@ def show_guide_menu() -> None:
     print("\n" + "-" * 80)
     print("2. CONFIGURATION & SETTINGS COMMANDS:")
     print("-" * 80)
+
+    print("\n  --set-folder-as-title")
+    print("      Description:  Enables strict '<Anime folder name> <index>.<ext>' filename formatting.")
+    print("      Example:      python main.py --set-folder-as-title")
+
+    print("\n  --unset-folder-as-title")
+    print("      Description:  Disables strict folder indexing, falling back to sequential AI naming.")
+    print("      Example:      python main.py --unset-folder-as-title")
 
     print("\n  --set-target-directory \"<DIRECTORY_PATH>\"")
     print("      Description:  Updates the anime storage directory in your .env configuration.")
@@ -187,26 +191,6 @@ def show_guide_menu() -> None:
 
     print("\n" + "=" * 80 + "\n")
 
-
-IGNORED_FILE = PROJECT_DIR / "ignored.json"
-
-def load_ignored() -> list:
-    """Loads persisted ignored list from ignored.json. Auto-creates the file if it does not exist."""
-    if not IGNORED_FILE.exists():
-        IGNORED_FILE.write_text("[]", encoding="utf-8")
-        return []
-    try:
-        data = json.loads(IGNORED_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return [str(x) for x in data if str(x).strip()]
-    except (json.JSONDecodeError, OSError):
-        pass
-    return []
-
-def save_ignored(items: list) -> None:
-    """Persists ignored list to ignored.json."""
-    IGNORED_FILE.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
-
 def main():
     # If no arguments provided -> show full guide menu automatically
     if len(sys.argv) == 1:
@@ -229,7 +213,7 @@ def main():
         nargs="*",
         default=None,
         metavar="FOLDER_OR_FILE",
-        help="Adds folders or files to the ignore list (saved to ignored.json, applied on every automation run)"
+        help="Adds folders or files to the ignore list (saved to SQLite, applied on every automation run)"
     )
     parser.add_argument("--list-ignored", action="store_true", help="Displays all currently ignored folders and files")
     parser.add_argument(
@@ -247,8 +231,9 @@ def main():
     parser.add_argument("--headful-browser", action="store_true", help="Runs browser in visible GUI mode")
     parser.add_argument("--verbose", action="store_true", help="Enables verbose DEBUG logging")
 
-
-    # Configuration Flags
+    # Settings & Configuration Flags
+    parser.add_argument("--set-folder-as-title", action="store_true", help="Enables '<Folder Name> <01>.<ext>' filename indexing template")
+    parser.add_argument("--unset-folder-as-title", action="store_true", help="Disables '<Folder Name> <01>.<ext>' template (falls back to AI/sequential)")
     parser.add_argument("--set-target-directory", type=str, metavar="PATH", help="Updates target anime storage directory in .env")
     parser.add_argument("--set-audio-preference", type=str, metavar="PREF", help="Sets audio preference ('sub', 'dub', 'sub_strict', 'dub_strict')")
     parser.add_argument("--set-preferred-resolution", type=str, metavar="RES", help="Sets preferred resolution ('1080', '720', '480', '360') in .env")
@@ -261,6 +246,16 @@ def main():
 
     # 1. Handle Configuration Updates
     config_action_taken = False
+
+    if args.set_folder_as_title:
+        db_manager.set_bool_setting("folder_as_title", True)
+        print("[OK] Enabled filename template: '<Anime folder name> <index>.<format>'")
+        config_action_taken = True
+
+    if args.unset_folder_as_title:
+        db_manager.set_bool_setting("folder_as_title", False)
+        print("[OK] Disabled folder template. Reverted to AI/sequential filename format.")
+        config_action_taken = True
 
     if args.set_target_directory:
         target_p = Path(args.set_target_directory).resolve()
@@ -313,46 +308,44 @@ def main():
         print("[OK] Scheduled tasks removed successfully.")
         return 0
 
-    # 2. Handle Ignore List Management (standalone commands — no automation needed)
+    # 2. Handle Ignore List Management
     if args.list_ignored:
-        current = load_ignored()
+        current = db_manager.get_ignored_items()
         if current:
-            print(f"[INFO] Currently ignored ({len(current)} item(s)):")
+            print(f"\n[INFO] Currently ignored ({len(current)} item(s)):")
             for entry in current:
                 print(f"     - {entry}")
+            print()
         else:
-            print("[INFO] The ignore list is empty.")
+            print("\n[INFO] The ignore list is empty.\n")
         return 0
 
     if args.reset_ignored:
-        save_ignored([])
+        db_manager.clear_ignored_items()
         print("[OK] Ignore list cleared. All folders and files will be processed on the next run.")
         return 0
 
     if args.unignore_items is not None:
-        # Parse items to remove
         to_remove: list = []
         for it in args.unignore_items:
             for sub in str(it).split(","):
                 clean = sub.strip().strip("'\"").strip()
                 if clean:
-                    to_remove.append(clean.lower())
+                    to_remove.append(clean)
         if not to_remove:
             print("[ERROR] --unignore requires at least one folder or file name.")
             return 1
-        current = load_ignored()
-        updated = [x for x in current if x.lower() not in to_remove]
-        removed = [x for x in current if x.lower() in to_remove]
-        save_ignored(updated)
+        removed = db_manager.remove_ignored_items(to_remove)
         if removed:
             print(f"[OK] Removed {len(removed)} item(s) from ignore list:")
             for entry in removed:
                 print(f"     - {entry}")
         else:
             print("[INFO] No matching items found in the ignore list.")
-        if updated:
-            print(f"[INFO] Remaining ignored ({len(updated)} item(s)):")
-            for entry in updated:
+        remaining = db_manager.get_ignored_items()
+        if remaining:
+            print(f"[INFO] Remaining ignored ({len(remaining)} item(s)):")
+            for entry in remaining:
                 print(f"     - {entry}")
         return 0
 
@@ -363,7 +356,6 @@ def main():
     is_stream = args.start_automation_stream
     is_auto = args.start_automation or is_stream
     is_poster = args.synchronize_posters
-    # Capture explicit user intent before the fallback (needed to detect standalone --ignore)
     explicit_action = is_auto or is_poster
 
     # Default to running automation if neither is explicitly passed but other execution flags are
@@ -384,28 +376,21 @@ def main():
                 if clean:
                     cli_ignored.append(clean)
 
-    # If --ignore is provided without any explicit action flag: persist and exit
+    # Standalone --ignore: save to database and exit
     if args.ignore_items is not None and not explicit_action:
-        persisted = load_ignored()
-        merged = list(dict.fromkeys(persisted + cli_ignored))  # dedupe, preserve order
-        save_ignored(merged)
         if cli_ignored:
-            print(f"[OK] Added {len(cli_ignored)} item(s) to ignore list (ignored.json):")
+            added = db_manager.add_ignored_items(cli_ignored)
+            print(f"[OK] Added {added} item(s) to ignore list in database:")
             for entry in cli_ignored:
                 print(f"     - {entry}")
-            if len(merged) > len(cli_ignored):
-                print(f"[INFO] Total ignored items: {len(merged)}")
+            total_items = db_manager.get_ignored_items()
+            print(f"[INFO] Total ignored items: {len(total_items)}")
         else:
             print("[INFO] No items specified. Ignore list unchanged.")
         return 0
 
-    # Load persisted ignored items and merge with CLI items
-    persisted = load_ignored()
-    all_ignored = list(dict.fromkeys(persisted + cli_ignored))  # dedupe, persisted first
-
-    # If CLI provided new items alongside --start-automation, persist the merged result
     if cli_ignored:
-        save_ignored(all_ignored)
+        db_manager.add_ignored_items(cli_ignored)
 
     return run_pipeline(
         start_automation=is_auto,
@@ -417,10 +402,8 @@ def main():
         preferred_resolution=selected_res,
         headful_browser=args.headful_browser,
         verbose=args.verbose,
-        ignored=all_ignored if all_ignored else None
+        ignored=cli_ignored if cli_ignored else None
     )
-
 
 if __name__ == "__main__":
     sys.exit(main())
-
