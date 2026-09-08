@@ -259,9 +259,13 @@ async def _async_pipeline(
                     poster_url=poster_url
                 )
 
-            # 3. Synchronize Poster Artwork if needed
-            poster_status_msg = "[OK] Present"
-            if not poster_manager.has_poster(folder_path):
+            # 3. Synchronize Poster Artwork if requested
+            has_existing_poster = poster_manager.has_poster(folder_path)
+            if has_existing_poster:
+                poster_status_msg = "[OK] Present"
+            elif not synchronize_posters:
+                poster_status_msg = "Missing (Run --synchronize-posters)"
+            else:
                 if dry_run:
                     poster_status_msg = "[DRY-RUN] Would download poster.png"
                 else:
@@ -275,8 +279,11 @@ async def _async_pipeline(
                             total_posters_saved += 1
                             db_manager.mark_poster_downloaded(series_id, True)
                             poster_status_msg = "[OK] Saved poster.png"
+                        else:
+                            poster_status_msg = "[!] Poster save failed"
                     else:
                         poster_status_msg = "[!] Poster download failed"
+
 
             # 4. Fetch Available Release Catalog
             play_url_target = f"{scraper.active_base_url}/play/{site_session}"
@@ -432,7 +439,7 @@ async def _async_pipeline(
 
 def run_pipeline(
     start_automation: bool = True,
-    synchronize_posters: bool = True,
+    synchronize_posters: bool = False,
     stream_events: bool = False,
     dry_run: bool = False,
     single_cycle: bool = False,

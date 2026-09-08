@@ -361,7 +361,7 @@ def main():
     # Default to running automation if neither is explicitly passed but other execution flags are
     if not is_auto and not is_poster:
         is_auto = True
-        is_poster = True
+        is_poster = False
 
     selected_res = args.preferred_resolution.strip().lower().rstrip("p") if args.preferred_resolution else PREFERRED_RESOLUTION
     if selected_res not in VALID_RESOLUTIONS:
