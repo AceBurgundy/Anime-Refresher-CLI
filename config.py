@@ -10,8 +10,6 @@ from constants import (
     DEFAULT_MODEL_FILENAME,
     DEFAULT_MODEL_URL,
     MODEL_MIN_SIZE_BYTES,
-    POSTER_FILENAME,
-    POSTER_CSS_SELECTOR,
     DEFAULT_TARGET_FOLDER_NAME,
     DEFAULT_AUDIO_PREFERENCE,
     VALID_AUDIO_PREFERENCES,
@@ -65,9 +63,6 @@ PREFERRED_RESOLUTION = _raw_res if _raw_res in VALID_RESOLUTIONS else DEFAULT_PR
 ERRORS_HTML_PATH = TARGET_DIR / ERRORS_HTML_FILENAME
 ERROR_REPORT_PATH = ERRORS_HTML_PATH
 
-# Poster configuration
-DOWNLOAD_POSTERS = os.getenv("DOWNLOAD_POSTERS", "true").lower() in ("true", "1", "yes")
-
 # Temp directory defaults to Windows %TEMP%\anime-refresher
 _custom_temp = os.getenv("TEMP_DIR", "").strip()
 if _custom_temp:
@@ -93,7 +88,7 @@ SCHEDULE_TIMES = [t.strip() for t in _raw_sched.split(",") if t.strip()]
 FALLBACK_MAX_RETRIES = int(os.getenv("FALLBACK_MAX_RETRIES", str(CONST_FALLBACK_RETRIES)))
 REQUEST_DELAY_SECONDS = int(os.getenv("REQUEST_DELAY_SECONDS", str(CONST_REQUEST_DELAY)))
 HEADLESS = os.getenv("HEADLESS", "true").lower() in ("true", "1", "yes")
-BROWSER_TYPE = os.getenv("BROWSER_TYPE", "firefox").lower()
+BROWSER_TYPE = os.getenv("BROWSER_TYPE", "camoufox").lower()
 
 # Legacy files (for auto-migration) & Log files
 STATE_FILE = PROJECT_DIR / "state.json"

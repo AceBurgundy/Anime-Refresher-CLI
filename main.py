@@ -80,8 +80,8 @@ def show_guide_menu() -> None:
     print("-" * 80)
     
     print("\n  --start-automation")
-    print("      Description:  Searches Animepahe per-series, verifies titles, synchronizes poster")
-    print("                    artwork, and downloads all missing episodes matching your quality rules.")
+    print("      Description:  Searches Animepahe per-series, verifies titles, and downloads all")
+    print("                    missing episodes matching your quality rules.")
     print("      Instructions: Use for standard episode syncing.")
     print("      Example:      python main.py --start-automation")
 
@@ -136,6 +136,12 @@ def show_guide_menu() -> None:
     print("      Description:  Launches the Camoufox browser in visible GUI mode.")
     print("      Instructions: Useful for debugging Cloudflare Turnstile or inspecting page layouts.")
     print("      Example:      python main.py --start-automation --headful-browser")
+
+    print("\n  --limit [<COUNT>]")
+    print("      Description:  Limits processing to only the first N (default: 5) anime folders.")
+    print("      Instructions: Useful for rapid diagnostic runs or testing updates on a small subset.")
+    print("      Example:      python main.py --start-automation --limit")
+    print("      Example:      python main.py --start-automation --limit 5")
 
     print("\n  --verbose")
     print("      Description:  Enables comprehensive DEBUG console and file logging.")
@@ -198,14 +204,13 @@ def main():
         return 0
 
     parser = argparse.ArgumentParser(
-        description="Anime Refresher - Automated Episode & Poster Synchronization Engine",
+        description="Anime Refresher - Automated Episode Synchronization Engine",
         add_help=True
     )
 
     # Execution Flags
     parser.add_argument("--start-automation", action="store_true", help="Searches and downloads missing anime episodes")
     parser.add_argument("--start-automation-stream", action="store_true", help="Outputs real-time type-prepended JSON stream on stdout")
-    parser.add_argument("--synchronize-posters", action="store_true", help="Scans anime folders and downloads missing poster.png cover images")
     parser.add_argument("--preferred-resolution", type=str, default=None, metavar="RES", help="Overrides preferred resolution ('1080', '720', '480', '360')")
     parser.add_argument(
         "--ignore",
@@ -229,6 +234,7 @@ def main():
     parser.add_argument("--single-cycle", action="store_true", help="Runs one pass and exits immediately")
     parser.add_argument("--maximum-downloads", type=int, default=None, metavar="NUMBER", help="Maximum number of episode downloads allowed in this run")
     parser.add_argument("--headful-browser", action="store_true", help="Runs browser in visible GUI mode")
+    parser.add_argument("--limit", type=int, nargs="?", const=5, default=None, metavar="COUNT", help="Limits processing to only the first N (default: 5) anime folders")
     parser.add_argument("--verbose", action="store_true", help="Enables verbose DEBUG logging")
 
     # Settings & Configuration Flags
@@ -355,13 +361,11 @@ def main():
     # 3. Handle Pipeline Execution
     is_stream = args.start_automation_stream
     is_auto = args.start_automation or is_stream
-    is_poster = args.synchronize_posters
-    explicit_action = is_auto or is_poster
+    explicit_action = is_auto
 
-    # Default to running automation if neither is explicitly passed but other execution flags are
-    if not is_auto and not is_poster:
+    # Default to running automation if not explicitly passed but other execution flags are
+    if not is_auto:
         is_auto = True
-        is_poster = False
 
     selected_res = args.preferred_resolution.strip().lower().rstrip("p") if args.preferred_resolution else PREFERRED_RESOLUTION
     if selected_res not in VALID_RESOLUTIONS:
@@ -394,7 +398,6 @@ def main():
 
     return run_pipeline(
         start_automation=is_auto,
-        synchronize_posters=is_poster,
         stream_events=is_stream,
         dry_run=args.dry_run,
         single_cycle=args.single_cycle,
@@ -402,7 +405,8 @@ def main():
         preferred_resolution=selected_res,
         headful_browser=args.headful_browser,
         verbose=args.verbose,
-        ignored=cli_ignored if cli_ignored else None
+        ignored=cli_ignored if cli_ignored else None,
+        folder_limit=args.limit
     )
 
 if __name__ == "__main__":

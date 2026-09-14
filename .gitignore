@@ -1,4 +1,7 @@
 .venv/
+env/
+venv/
+.python-version
 __pycache__/
 *.pyc
 .browser_profile/
