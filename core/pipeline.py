@@ -111,20 +111,12 @@ async def _async_pipeline(
     if not stream_events:
         logger.info("[Step 2/4] Verifying models/ directory and AI model file integrity...")
     if not MODELS_DIR.exists() or not model_manager.is_model_present():
-        logger.error("Automation halted: models/ directory or required AI model file does not exist.")
-        print("\n[ERROR] Automation halted: models/ directory or required AI model file does not exist!")
-        print(f"Target location: {MODEL_PATH}")
-        print("Please run 'python main.py --download-model' to install the required model before running automation.\n")
-        if stream_events:
-            emit_stream_event(
-                anime_name="System",
-                episode_num=0,
-                filename="",
-                status="failed",
-                short_error_message="models/ directory or required AI model file does not exist",
-                error_log_message="Please run 'python main.py --download-model' to install the model before running automation."
-            )
-        return 1
+        logger.warning(f"AI model not found at {MODEL_PATH}. Continuing execution using deterministic regex and heuristic matching fallback.")
+        if not stream_events:
+            print(f"[WARNING] AI model not found in models/. Continuing execution with deterministic regex & heuristic fallback.\n")
+    else:
+        if not stream_events:
+            logger.info("AI model verified successfully.")
 
     # Step 3: Scan Local Anime Collection with ignored filters
     # Combine DB ignored items and CLI ignored items
@@ -149,7 +141,7 @@ async def _async_pipeline(
     downloader = ResilientDownloader(temp_dir=TEMP_DIR)
     state_manager = StateManager()
 
-    # Read folder_as_title preference from SQLite (default is True)
+    # Default behavior: episodes strictly follow parent folder names (<Folder Name> <01>.<ext>)
     use_folder_as_title = db_manager.get_bool_setting("folder_as_title", default=True)
 
     total_downloads_completed = 0
@@ -299,6 +291,61 @@ async def _async_pipeline(
                         fetch_error = False
                     except Exception as retry_err:
                         logger.warning(f"Retry on rotated mirror failed for '{folder_name}': {retry_err}")
+
+            if not fetch_error and not catalog_episodes and len(existing_eps) > 0:
+                logger.info(
+                    f"Series '{folder_name}' has {len(existing_eps)} local episode(s) but "
+                    f"catalog returned 0 releases for session '{site_session}'. "
+                    f"Probing Animepahe for updated session..."
+                )
+                try:
+                    re_candidates = await asyncio.wait_for(scraper.search_anime_title(folder_name), timeout=25.0)
+                except asyncio.TimeoutError:
+                    re_candidates = []
+
+                if re_candidates:
+                    re_best, re_score, _, _ = ai_helper.rank_and_score_candidates(
+                        folder_title=folder_name,
+                        candidates=re_candidates,
+                        threshold=0.75
+                    )
+                    if re_best and re_best.get("session"):
+                        candidate_session = re_best.get("session", "").strip()
+                        candidate_title = re_best.get("title", "").strip() or site_title
+                        # Always re-probe with the best candidate — even if the session is the same,
+                        # a live attempt may succeed (transient 404 / stale session recovery).
+                        probe_url = f"{scraper.active_base_url}/play/{candidate_session}"
+                        probe_episodes: Dict[int, str] = {}
+                        try:
+                            _, probe_episodes = await asyncio.wait_for(
+                                scraper.get_show_episodes(probe_url), timeout=45.0
+                            )
+                        except Exception as probe_err:
+                            logger.warning(
+                                f"Re-probe failed for '{folder_name}' with session "
+                                f"'{candidate_session}': {probe_err}"
+                            )
+
+                        if probe_episodes:
+                            logger.info(
+                                f"Recovered session for '{folder_name}': "
+                                f"'{site_session}' -> '{candidate_session}' — "
+                                f"{len(probe_episodes)} episode(s) now available."
+                            )
+                            site_session = candidate_session
+                            site_title = candidate_title
+                            catalog_episodes = probe_episodes
+                            db_manager.upsert_series(
+                                folder_path=folder_path,
+                                folder_name=folder_name,
+                                site_title=site_title,
+                                site_session=site_session
+                            )
+                        else:
+                            logger.warning(
+                                f"Session re-probe returned 0 episodes for '{folder_name}' "
+                                f"(candidate session: '{candidate_session}'). Skipping this run."
+                            )
 
             if fetch_error:
                 missing_eps = []
