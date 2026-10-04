@@ -33,10 +33,9 @@ ERROR_REPORT_FILENAME: str = "errors.html"
 
 DEFAULT_SCHEDULE_TIMES: List[str] = ["06:00", "12:00", "22:00"]
 DEFAULT_MIRRORS: List[str] = [
-    "https://animepahe.pw",
-    "https://animepahe.org",
     "https://animepahe.com",
-    "https://animepahe.ru",
+    "https://animepahe.org",
+    "https://animepahe.pw",
 ]
 
 VIDEO_EXTENSIONS: Set[str] = {".mkv", ".mp4", ".ts", ".avi", ".mov", ".m4v"}
