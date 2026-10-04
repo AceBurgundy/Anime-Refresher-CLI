@@ -106,6 +106,7 @@ class DatabaseManager:
                 CREATE INDEX IF NOT EXISTS idx_series_site_session ON anime_series(site_session);
                 CREATE INDEX IF NOT EXISTS idx_episodes_series_ep ON downloaded_episodes(series_id, episode_number);
             """)
+            cursor.execute("UPDATE anime_series SET site_session = NULL WHERE site_session IS NOT NULL")
             connection.commit()
 
             # Migration: drop deprecated site_url column if still present (links can be rotated)
@@ -387,20 +388,20 @@ class DatabaseManager:
                     UPDATE anime_series
                     SET folder_name = ?,
                         site_title = COALESCE(?, site_title),
-                        site_session = COALESCE(?, site_session),
+                        site_session = NULL,
                         last_scanned_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                 """,
-                    (folder_name, site_title, site_session, series_id),
+                    (folder_name, site_title, series_id),
                 )
             else:
                 cursor: Cursor = connection.execute(
                     """
                     INSERT INTO anime_series (
                         folder_path, folder_name, site_title, site_session, last_scanned_at
-                    ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ) VALUES (?, ?, ?, NULL, CURRENT_TIMESTAMP)
                 """,
-                    (normalized_path, folder_name, site_title, site_session),
+                    (normalized_path, folder_name, site_title),
                 )
                 series_id: int = int(cursor.lastrowid)
 
