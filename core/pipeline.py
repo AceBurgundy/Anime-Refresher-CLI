@@ -257,54 +257,85 @@ async def _async_pipeline(
                     print(f"\n[INFO] Maximum download limit ({maximum_downloads}) reached. Concluding run.")
                 break
 
-            # 1. Lookup in SQLite Series Cache
+            # 1. Lookup in SQLite Series Cache for confirmed site_title
             cached: Optional[Dict[str, Any]] = db_manager.get_series_by_folder_path(folder_path)
-            site_title: Optional[str] = cached.get("site_title") if cached else None
-            site_session: Optional[str] = cached.get("site_session") if cached else None
+            cached_site_title: Optional[str] = cached.get("site_title") if cached else None
             series_id: Optional[int] = cached.get("id") if cached else None
 
-            # 2. First-time lookup: Multi-Tier Search & Candidate Ranking
-            if not site_session:
-                if not stream_events:
-                    logger.info(f"[{series_index}/{len(local_folders)}] Resolving series mapping for: '{folder_name}'...")
-                
-                candidates: List[Dict[str, Any]]
-                try:
-                    candidates: List[Dict[str, Any]] = await asyncio_wait_for(scraper.search_anime_title(folder_name), timeout=25.0)
-                except AsyncTimeoutError:
-                    candidates: List[Dict[str, Any]] = []
-                    logger.warning(f"Search timed out (25s) for '{folder_name}'")
+            # Inter-series pacing jitter to avoid triggering provider search rate limits
+            if series_index > 1:
+                await scraper.jitter(0.8, 1.5)
 
-                if not candidates:
+            # 2. Dynamic Live Resolution: Always resolve fresh session from active mirror
+            if not stream_events:
+                logger.info(f"[{series_index}/{len(local_folders)}] Dynamically resolving '{folder_name}' on {scraper.active_base_url}...")
+
+            search_query: str = cached_site_title or folder_name
+            candidates: List[Dict[str, Any]] = []
+            search_timed_out: bool = False
+            try:
+                candidates = await asyncio_wait_for(scraper.search_anime_title(search_query), timeout=90.0)
+            except AsyncTimeoutError:
+                candidates = []
+                search_timed_out = True
+                logger.warning(f"Search timed out (90s) for '{search_query}'")
+
+            # Fallback query with folder_name if cached_site_title yielded no results
+            if not candidates and not search_timed_out and cached_site_title and cached_site_title != folder_name:
+                try:
+                    candidates = await asyncio_wait_for(scraper.search_anime_title(folder_name), timeout=90.0)
+                except AsyncTimeoutError:
+                    candidates = []
+                    search_timed_out = True
+                    logger.warning(f"Fallback search timed out (90s) for '{folder_name}'")
+
+            if not candidates:
+                if search_timed_out:
+                    error_reporter.add_generic_error(
+                        folder_name=folder_name,
+                        error_type="search_timeout",
+                        message=f"Search request for '{search_query}' timed out during mirror rotation / challenge clearance. Will retry automatically on next run.",
+                        suggestion="No action needed. Cloudflare challenge or mirror rate-limits delayed response.",
+                        base_url=scraper.active_base_url
+                    )
+                    status_note_msg: str = "[!] Search Timed Out (Logged to errors.html)"
+                else:
                     error_reporter.add_title_mismatch_error(
                         folder_name=folder_name,
-                        search_query=folder_name,
+                        search_query=search_query,
                         closest_candidate="",
                         similarity_score=0.0,
                         base_url=scraper.active_base_url
                     )
-                    _render_series_box(
-                        index=series_index,
-                        total=len(local_folders),
-                        folder_name=folder_name,
-                        site_title="Not Found on Animepahe",
-                        local_count=len(existing_episodes),
-                        available_count=0,
-                        missing_count=0,
-                        status_note="[!] No search results found (Logged to errors.html)"
-                    )
-                    continue
+                    status_note_msg: str = "[!] No search results found (Logged to errors.html)"
 
-                best_candidate: Optional[Dict[str, Any]]
-                best_score: float
-                closest_candidate: Optional[Dict[str, Any]]
-                closest_score: float
+                _render_series_box(
+                    index=series_index,
+                    total=len(local_folders),
+                    folder_name=folder_name,
+                    site_title="Not Found on Animepahe" if not search_timed_out else "Search Timeout",
+                    local_count=len(existing_episodes),
+                    available_count=0,
+                    missing_count=0,
+                    status_note=status_note_msg
+                )
+                continue
+
+            best_candidate: Optional[Dict[str, Any]] = None
+            # If cached_site_title is known, look for exact or close title match among candidates
+            if cached_site_title:
+                clean_target: str = cached_site_title.strip().lower()
+                for cand in candidates:
+                    if cand.get("title", "").strip().lower() == clean_target:
+                        best_candidate = cand
+                        break
+
+            if not best_candidate:
                 best_candidate, best_score, closest_candidate, closest_score = ai_helper.rank_and_score_candidates(
                     folder_title=folder_name,
                     candidates=candidates,
                     threshold=0.75
                 )
-
                 if not best_candidate:
                     closest_title: str = closest_candidate.get("title", "") if closest_candidate else "None"
                     error_reporter.add_title_mismatch_error(
@@ -326,24 +357,23 @@ async def _async_pipeline(
                     )
                     continue
 
-                # Match resolved! Persist mapping to SQLite
-                site_title: Optional[str] = best_candidate.get("title", "").strip()
-                site_session: Optional[str] = best_candidate.get("session", "").strip()
-                series_id: Optional[int] = db_manager.upsert_series(
-                    folder_path=folder_path,
-                    folder_name=folder_name,
-                    site_title=site_title,
-                    site_session=site_session
-                )
+            # Extract fresh, live session and persist confirmed title (without caching rotatable session)
+            site_title: str = best_candidate.get("title", "").strip() or folder_name
+            live_session: str = str(best_candidate.get("session", "")).strip()
+            series_id = db_manager.upsert_series(
+                folder_path=folder_path,
+                folder_name=folder_name,
+                site_title=site_title
+            )
 
-            # 3. Fetch Available Release Catalog
-            play_url_target: str = f"{scraper.active_base_url}/play/{site_session}"
+            # 3. Fetch Available Release Catalog via Live Session
+            play_url_target: str = f"{scraper.active_base_url}/play/{live_session}"
             catalog_episodes: Dict[int, str] = {}
             fetch_error: bool = False
             try:
                 _, catalog_episodes = await asyncio_wait_for(scraper.get_show_episodes(play_url_target), timeout=45.0)
             except Exception as catalog_error:
-                fetch_error: bool = True
+                fetch_error = True
                 logger.warning(f"Could not retrieve catalog for '{folder_name}': {catalog_error}")
 
             if fetch_error:
@@ -369,74 +399,21 @@ async def _async_pipeline(
                     await scraper._reset_browser_context()
                     await scraper.rotate_mirror()
                     await asyncio_sleep(cooldown_sec)
-                    consecutive_catalog_failures: int = 0
+                    consecutive_catalog_failures = 0
 
-                    # Retry catalog retrieval for this series on the newly rotated mirror
-                    play_url_target: str = f"{scraper.active_base_url}/play/{site_session}"
+                    # Re-query rotated mirror fresh for updated live session
                     try:
-                        logger.info(f"Retrying catalog retrieval for '{folder_name}' on rotated mirror: {scraper.active_base_url}")
+                        logger.info(f"Retrying series resolution for '{folder_name}' on rotated mirror: {scraper.active_base_url}")
+                        rot_candidates: List[Dict[str, Any]] = await asyncio_wait_for(scraper.search_anime_title(site_title or folder_name), timeout=25.0)
+                        if rot_candidates:
+                            rot_best, _, _, _ = ai_helper.rank_and_score_candidates(folder_title=folder_name, candidates=rot_candidates, threshold=0.70)
+                            if rot_best and rot_best.get("session"):
+                                live_session = str(rot_best.get("session")).strip()
+                        play_url_target = f"{scraper.active_base_url}/play/{live_session}"
                         _, catalog_episodes = await asyncio_wait_for(scraper.get_show_episodes(play_url_target), timeout=45.0)
-                        fetch_error: bool = False
+                        fetch_error = False
                     except Exception as retry_err:
                         logger.warning(f"Retry on rotated mirror failed for '{folder_name}': {retry_err}")
-
-            if not fetch_error and not catalog_episodes and len(existing_episodes) > 0:
-                logger.info(
-                    f"Series '{folder_name}' has {len(existing_episodes)} local episode(s) but "
-                    f"catalog returned 0 releases for session '{site_session}'. "
-                    f"Probing Animepahe for updated session..."
-                )
-                recovery_candidates: List[Dict[str, Any]]
-                try:
-                    recovery_candidates: List[Dict[str, Any]] = await asyncio_wait_for(scraper.search_anime_title(folder_name), timeout=25.0)
-                except AsyncTimeoutError:
-                    recovery_candidates: List[Dict[str, Any]] = []
-
-                if recovery_candidates:
-                    recovery_best_candidate: Optional[Dict[str, Any]]
-                    recovery_best_score: float
-                    recovery_best_candidate, recovery_best_score, _, _ = ai_helper.rank_and_score_candidates(
-                        folder_title=folder_name,
-                        candidates=recovery_candidates,
-                        threshold=0.75
-                    )
-                    if recovery_best_candidate and recovery_best_candidate.get("session"):
-                        candidate_session: str = str(recovery_best_candidate.get("session", "")).strip()
-                        candidate_title: str = str(recovery_best_candidate.get("title", "")).strip() or (site_title or "")
-                        # Always re-probe with the best candidate — even if the session is the same,
-                        # a live attempt may succeed (transient 404 / stale session recovery).
-                        probe_url: str = f"{scraper.active_base_url}/play/{candidate_session}"
-                        probe_episodes: Dict[int, str] = {}
-                        try:
-                            _, probe_episodes = await asyncio_wait_for(
-                                scraper.get_show_episodes(probe_url), timeout=45.0
-                            )
-                        except Exception as probe_error:
-                            logger.warning(
-                                f"Re-probe failed for '{folder_name}' with session "
-                                f"'{candidate_session}': {probe_error}"
-                            )
-
-                        if probe_episodes:
-                            logger.info(
-                                f"Recovered session for '{folder_name}': "
-                                f"'{site_session}' -> '{candidate_session}' — "
-                                f"{len(probe_episodes)} episode(s) now available."
-                            )
-                            site_session: Optional[str] = candidate_session
-                            site_title: Optional[str] = candidate_title
-                            catalog_episodes: Dict[int, str] = probe_episodes
-                            db_manager.upsert_series(
-                                folder_path=folder_path,
-                                folder_name=folder_name,
-                                site_title=site_title,
-                                site_session=site_session
-                            )
-                        else:
-                            logger.warning(
-                                f"Session re-probe returned 0 episodes for '{folder_name}' "
-                                f"(candidate session: '{candidate_session}'). Skipping this run."
-                            )
 
             missing_episodes: List[int]
             status_note: str
