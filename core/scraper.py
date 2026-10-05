@@ -631,7 +631,7 @@ class AnimepaheScraper:
             except Exception:
                 pass
 
-            await asyncio_sleep(2.0)
+            await asyncio_sleep(1.5)
 
         try:
             title: str = await page.title()
@@ -652,6 +652,13 @@ class AnimepaheScraper:
                 and "Turnstile" not in title
                 and "Verify you are human" not in title
             )
+            if not is_valid:
+                screenshot_path: Path = self.debug_dir / f"cloudflare_timeout_{int(current_timestamp())}.png"
+                try:
+                    await page.screenshot(path=str(screenshot_path), full_page=True)
+                    logger.info(f"Saved Cloudflare challenge diagnostic screenshot to {screenshot_path}")
+                except Exception:
+                    pass
             return is_valid
         except Exception:
             return False
@@ -669,14 +676,14 @@ class AnimepaheScraper:
         for url in self.base_urls:
             try:
                 logger.info(f"Testing mirror connection: {url}...")
-                response: Optional[Any] = await page.goto(url, wait_until="domcontentloaded", timeout=6000)
-                passed: bool = await self._handle_cloudflare_if_present(page, max_wait=8)
+                response: Optional[Any] = await page.goto(url, wait_until="domcontentloaded", timeout=12000)
+                passed: bool = await self._handle_cloudflare_if_present(page, max_wait=15)
                 if passed:
                     self.active_base_url = url
                     logger.info(f"Selected active Animepahe mirror: {self.active_base_url}")
                     return url
                 else:
-                    logger.debug(f"Mirror {url} did not clear challenge in 8s. Probing next mirror...")
+                    logger.debug(f"Mirror {url} did not clear challenge in 15s. Probing next mirror...")
             except Exception as error:
                 logger.debug(f"Mirror {url} probe timed out or failed: {error}")
 
@@ -902,6 +909,7 @@ class AnimepaheScraper:
             if needs_nav:
                 logger.debug(f"Ensuring page is on active mirror ({self.active_base_url}), currently at '{current_url}'")
                 page, _ = await self._safe_goto(self.active_base_url, wait_until="commit", timeout=20000)
+                self.page = page
                 passed: bool = await self._handle_cloudflare_if_present(page, max_wait=25)
                 if not passed and allow_rotate and len(self.base_urls) > 1:
                     logger.warning(f"Active mirror {self.active_base_url} blocked by Cloudflare. Rotating mirror...")
@@ -913,7 +921,9 @@ class AnimepaheScraper:
             logger.debug(f"Error ensuring mirror navigation: {error}")
             return False
 
-    async def _execute_single_search_api_call(self, page: Page, query_str: str) -> List[Dict[str, Any]]:
+    async def _execute_single_search_api_call(
+        self, page: Page, query_str: str, allow_retry: bool = True
+    ) -> List[Dict[str, Any]]:
         """
         Executes a single search API request against Animepahe via browser page evaluate.
 
@@ -923,6 +933,8 @@ class AnimepaheScraper:
             Playwright page instance.
         query_str : str
             Query string to search.
+        allow_retry : bool, default True
+            Whether a single retry is permitted on challenge or rate limit.
 
         Returns
         -------
@@ -930,12 +942,14 @@ class AnimepaheScraper:
             List of matching anime dictionaries returned by API.
         """
         try:
-            on_mirror: bool = await self._ensure_on_mirror(page)
+            target_page: Page = self.page if (self.page and not self.page.is_closed()) else page
+            on_mirror: bool = await self._ensure_on_mirror(target_page)
             if not on_mirror:
                 logger.warning(f"Active mirror {self.active_base_url} is not accessible for search API")
                 return []
+            active_page: Page = self.page if (self.page and not self.page.is_closed()) else target_page
             eval_result: Any = await asyncio_wait_for(
-                page.evaluate('''async (queryTitle) => {
+                active_page.evaluate('''async (queryTitle) => {
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), 8000);
                     try {
@@ -959,11 +973,20 @@ class AnimepaheScraper:
 
             if isinstance(eval_result, dict):
                 status: int = eval_result.get("status", 0)
-                if status in (403, 503, 520):
+                if status == 429:
+                    logger.warning(f"Search API returned status 429 (Rate Limited) on {self.active_base_url} for '{query_str}'.")
+                    if allow_retry:
+                        logger.info("Applying rate-limit cooldown (3s-5s) and rotating mirror...")
+                        await self.jitter(3.0, 5.0)
+                        await self.rotate_mirror()
+                        fresh_page: Page = await self._create_page()
+                        self.page = fresh_page
+                        return await self._execute_single_search_api_call(fresh_page, query_str, allow_retry=False)
+                elif status in (403, 503, 520):
                     logger.warning(f"Search API returned status {status} (Cloudflare challenge suspected). Waiting for clearance...")
-                    passed: bool = await self._handle_cloudflare_if_present(page, max_wait=20)
-                    if passed:
-                        return await self._execute_single_search_api_call(page, query_str)
+                    passed: bool = await self._handle_cloudflare_if_present(active_page, max_wait=20)
+                    if passed and allow_retry:
+                        return await self._execute_single_search_api_call(active_page, query_str, allow_retry=False)
                 data: Optional[List[Dict[str, Any]]] = eval_result.get("data")
                 if data is not None:
                     return data
@@ -1064,8 +1087,11 @@ class AnimepaheScraper:
             # Tier 1 - 3: Progressive decomposed queries
             queries: List[str] = self.ai_helper.decompose_search_queries(title)
             for tier_index, query_candidate in enumerate(queries, start=1):
+                if tier_index > 1:
+                    await self.jitter(0.3, 0.7)
                 logger.debug(f"[Search Tier {tier_index}] Querying Animepahe: '{query_candidate}'")
-                results: List[Dict[str, Any]] = await self._execute_single_search_api_call(page, query_candidate)
+                active_page: Page = self.page if (self.page and not self.page.is_closed()) else page
+                results: List[Dict[str, Any]] = await self._execute_single_search_api_call(active_page, query_candidate)
                 if results:
                     logger.debug(f"[Search Tier {tier_index}] Found {len(results)} candidate(s) for query: '{query_candidate}'")
                     return results
@@ -1075,8 +1101,10 @@ class AnimepaheScraper:
             if aliases:
                 for alias_item in aliases:
                     for alias_query in self.ai_helper.decompose_search_queries(alias_item):
+                        await self.jitter(0.3, 0.7)
                         logger.debug(f"[Search Tier 4 Alias] Querying Animepahe with alias query: '{alias_query}'")
-                        alias_results: List[Dict[str, Any]] = await self._execute_single_search_api_call(page, alias_query)
+                        active_page = self.page if (self.page and not self.page.is_closed()) else page
+                        alias_results: List[Dict[str, Any]] = await self._execute_single_search_api_call(active_page, alias_query)
                         if alias_results:
                             return alias_results
 
@@ -1354,6 +1382,96 @@ class AnimepaheScraper:
                 pass
             raise
 
+    async def _resolve_interstitial_redirect(self, initial_url: str, timeout: float = 20.0) -> Tuple[Page, str]:
+        """
+        Dynamically observes and navigates through interstitial redirect pages (e.g. pahe.win countdowns)
+        using state-driven DOM watchers instead of fixed sleep intervals. On timeout threshold,
+        captures diagnostic screenshots and executes algorithmic/regex script extraction.
+
+        Parameters
+        ----------
+        initial_url : str
+            The redirect or direct stream URL selected from download options.
+        timeout : float, default 20.0
+            Maximum duration in seconds to observe and resolve the destination page.
+
+        Returns
+        -------
+        Tuple[Page, str]
+            Tuple of active Page and resolved destination Kwik URL.
+        """
+        page: Page
+        page, _ = await self._safe_goto(initial_url, wait_until="commit", timeout=45000)
+        start_time: float = current_timestamp()
+
+        # Dynamic state-driven observer loop
+        while (current_timestamp() - start_time) < timeout:
+            current_url: str = page.url or ""
+            # If already at kwik direct endpoint
+            if "/f/" in current_url or ("kwik" in current_url and "/d/" not in current_url):
+                return page, current_url
+
+            # Check page title and content for Cloudflare
+            await self._handle_cloudflare_if_present(page, max_wait=3)
+
+            # Check if destination Kwik URL is already visible in DOM or scripts
+            try:
+                extracted_url: str = await page.evaluate(r'''() => {
+                    const match = document.documentElement.innerHTML.match(/https?:\/\/(?:kwik\.[a-z]+|pahe\.win)\/f\/([a-zA-Z0-9]+)/);
+                    return match ? match[0] : "";
+                }''')
+                if extracted_url and extracted_url != current_url and "/f/" in extracted_url:
+                    logger.debug(f"State observer extracted destination Kwik link from DOM: {extracted_url}")
+                    page, _ = await self._safe_goto(extracted_url, wait_until="commit", timeout=45000)
+                    return page, extracted_url
+            except Exception:
+                pass
+
+            # Check if a redirect/continue button is clickable (countdown finished)
+            try:
+                redirect_btn: Optional[ElementHandle] = await page.query_selector(
+                    "#redirect-link, a.btn, a.btn-primary, button.btn-primary, a:has-text('Continue'), a:has-text('Download'), .btn-download, a[href*='/f/']"
+                )
+                if redirect_btn:
+                    is_visible: bool = await redirect_btn.is_visible()
+                    if is_visible:
+                        href: Optional[str] = await redirect_btn.get_attribute("href")
+                        if href and (href.startswith("http") or "/f/" in href):
+                            logger.debug(f"State observer detected actionable redirect button: {href}")
+                            page, _ = await self._safe_goto(href, wait_until="commit", timeout=45000)
+                            return page, page.url or href
+                        else:
+                            await redirect_btn.click(timeout=1500)
+            except Exception:
+                pass
+
+            await asyncio_sleep(0.5)
+
+        # Timeout reached: Watchdog Diagnostic Screenshot & Algorithmic Extraction Fallback
+        screenshot_path: Path = self.debug_dir / f"interstitial_timeout_{int(current_timestamp())}.png"
+        try:
+            await page.screenshot(path=str(screenshot_path), full_page=True)
+            logger.info(f"Saved interstitial watchdog timeout diagnostic screenshot to {screenshot_path}")
+        except Exception:
+            pass
+
+        # Algorithmic extraction fallback: search all script tags for redirect target
+        try:
+            script_contents: List[str] = await page.evaluate(
+                "() => Array.from(document.querySelectorAll('script')).map(s => s.textContent || s.innerText || '')"
+            )
+            for script_text in script_contents:
+                match: Optional[Match[str]] = re_search(r"https?://(?:kwik\.[a-z]+|pahe\.win)/f/([a-zA-Z0-9]+)", script_text)
+                if match:
+                    fallback_url: str = match.group(0)
+                    logger.info(f"Algorithmic watchdog extracted Kwik URL from script tag: {fallback_url}")
+                    page, _ = await self._safe_goto(fallback_url, wait_until="commit", timeout=45000)
+                    return page, fallback_url
+        except Exception as script_err:
+            logger.debug(f"Algorithmic script extraction error: {script_err}")
+
+        return page, page.url or initial_url
+
     async def download_episode_to_temp(
         self,
         anime_title: str,
@@ -1492,38 +1610,16 @@ class AnimepaheScraper:
                 f"Selected download stream for '{anime_title}' Ep {episode_num}: {kwik_url}"
             )
 
-            # Follow kwik redirect link
-            page, _ = await self._safe_goto(kwik_url, wait_until="commit", timeout=45000)
-            await asyncio_sleep(2.0)
-
-            # Extract destination Kwik URL from redirect wrapper content if present
-            current_page_url: str = page.url or ""
-            html_content: str = await page.content()
-            regex_match: Optional[Match[str]] = re_search(
-                r"https?://(?:kwik\.[a-z]+|pahe\.win)/f/([a-zA-Z0-9]+)",
-                html_content,
-            )
-            destination_kwik_url: str = (
-                regex_match.group(0) if regex_match else current_page_url
-            )
-            if (
-                ("kwik" in destination_kwik_url or "/f/" in destination_kwik_url)
-                and destination_kwik_url != current_page_url
-                and "/f/" not in current_page_url
-            ):
-                logger.debug(
-                    f"Navigating from redirect wrapper to extracted Kwik URL: {destination_kwik_url}"
-                )
-                page, _ = await self._safe_goto(
-                    destination_kwik_url, wait_until="commit", timeout=45000
-                )
+            # Follow kwik redirect link using state-driven observer and watchdog fallback
+            page, destination_kwik_url = await self._resolve_interstitial_redirect(kwik_url, timeout=20.0)
 
             # Handle Cloudflare verification on destination Kwik page
             await self._handle_cloudflare_if_present(page, max_wait=30)
             await self.jitter(1.0, 2.0)
 
-            # Ensure page settles on actual Kwik download page
-            for _ in range(15):
+            # Ensure page settles on actual Kwik download page dynamically
+            settle_start: float = current_timestamp()
+            while (current_timestamp() - settle_start) < 15.0:
                 settle_title: str = await page.title()
                 settle_url: str = page.url or ""
                 if (
@@ -1539,7 +1635,7 @@ class AnimepaheScraper:
                         f"Kwik page settled: Title='{settle_title}', URL='{settle_url[:60]}...'"
                     )
                     break
-                await asyncio_sleep(1.0)
+                await asyncio_sleep(0.5)
 
             try:
                 await page.wait_for_load_state("domcontentloaded", timeout=15000)
@@ -1564,14 +1660,14 @@ class AnimepaheScraper:
 
             submit_element: Optional[ElementHandle] = None
             try:
-                submit_element: Optional[ElementHandle] = await page.wait_for_selector(download_selector, timeout=25000)
+                submit_element = await page.wait_for_selector(download_selector, timeout=20000)
             except Exception:
                 logger.debug(
                     "Download selector not immediately visible. Checking Cloudflare clearance and DOM state..."
                 )
                 await self._handle_cloudflare_if_present(page, max_wait=15)
                 try:
-                    submit_element: Optional[ElementHandle] = await page.wait_for_selector(download_selector, timeout=10000)
+                    submit_element = await page.wait_for_selector(download_selector, timeout=10000)
                 except Exception:
                     pass
 
@@ -1582,11 +1678,17 @@ class AnimepaheScraper:
                 )
                 if has_form:
                     logger.debug("Found form in DOM, acquiring submit element...")
-                    submit_element: Optional[ElementHandle] = await page.query_selector(
+                    submit_element = await page.query_selector(
                         "form button, form input[type='submit'], form"
                     )
 
             if not submit_element:
+                screenshot_path: Path = self.debug_dir / f"kwik_button_timeout_{int(current_timestamp())}.png"
+                try:
+                    await page.screenshot(path=str(screenshot_path), full_page=True)
+                    logger.info(f"Saved Kwik download button timeout diagnostic screenshot to {screenshot_path}")
+                except Exception:
+                    pass
                 logger.error("Download submit button not found on Kwik page")
                 return False
 
