@@ -194,15 +194,133 @@ class ErrorReporter:
             logger.error(f"Safety violation writing error report: {safety_error}")
             return False
 
-        # If no errors, remove existing error report or write empty clean state
+        # If no errors, render a clean state dashboard rather than unlinking
         if not self.errors:
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                    logger.info("Removed previous errors.html (all series synchronized cleanly).")
-                except Exception:
-                    pass
-            return True
+            now_str: str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            clean_html: str = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <meta http-equiv="refresh" content="30">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Anime Refresher - All Series Synchronized</title>
+    <style>
+        :root {{
+            --bg: #0f172a;
+            --surface: #1e293b;
+            --border: #334155;
+            --text: #f8fafc;
+            --text-muted: #94a3b8;
+            --primary: #38bdf8;
+            --success: #10b981;
+        }}
+        * {{
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }}
+        body {{
+            background-color: var(--bg);
+            color: var(--text);
+            padding: 2rem 1.5rem;
+            line-height: 1.5;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }}
+        .card {{
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 3rem 2.5rem;
+            max-width: 600px;
+            text-align: center;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.3);
+        }}
+        .icon {{
+            font-size: 3.5rem;
+            margin-bottom: 1rem;
+        }}
+        h1 {{
+            font-size: 1.75rem;
+            font-weight: 700;
+            color: var(--success);
+            margin-bottom: 0.75rem;
+        }}
+        p {{
+            color: var(--text-muted);
+            font-size: 1rem;
+            margin-bottom: 1.5rem;
+        }}
+        .badge {{
+            display: inline-block;
+            background: rgba(16, 185, 129, 0.15);
+            color: var(--success);
+            border: 1px solid rgba(16, 185, 129, 0.3);
+            padding: 0.35rem 0.85rem;
+            border-radius: 9999px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            margin-bottom: 1.5rem;
+        }}
+        .btn-reload {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.5rem;
+            margin-bottom: 1.5rem;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            color: var(--primary);
+            padding: 0.55rem 1.25rem;
+            border-radius: 8px;
+            font-size: 0.9rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+        }}
+        .btn-reload:hover {{
+            background: var(--primary);
+            color: #000;
+            border-color: var(--primary);
+        }}
+        .meta {{
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            border-top: 1px solid var(--border);
+            padding-top: 1rem;
+        }}
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div class="icon">✨</div>
+        <h1>All Series Synchronized</h1>
+        <div class="badge">0 Errors &bull; Status: Healthy</div>
+        <p>No attention required. All anime series matched catalog records cleanly without unresolved errors or title mismatches.</p>
+        <div>
+            <button class="btn-reload" onclick="location.reload(true)">↻ Refresh Status</button>
+        </div>
+        <div class="meta">
+            Last Synchronized: {now_str}<br>
+            <span style="font-size: 0.8rem; opacity: 0.75;">Auto-refreshing every 30s &bull; Live view</span>
+        </div>
+    </div>
+</body>
+</html>
+"""
+            try:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_text(clean_html, encoding="utf-8")
+                logger.info(f"Generated clean status report (0 errors) at: {output_path}")
+                return True
+            except Exception as write_error:
+                logger.error(f"Failed to write clean status report: {write_error}")
+                return False
 
         errors_json: str = json_dumps(
             [asdict(error_entry) for error_entry in self.errors],
@@ -214,6 +332,10 @@ class ErrorReporter:
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <meta http-equiv="refresh" content="30">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Anime Refresher - Attention Required</title>
     <style>
@@ -452,6 +574,7 @@ class ErrorReporter:
                 <p>The following folders could not be automatically processed and require attention.</p>
             </div>
             <div class="stats">
+                <button class="btn btn-secondary" onclick="location.reload(true)">↻ Refresh Status</button>
                 <div class="stat-badge">
                     <span>Pending Items:</span>
                     <span class="count" id="errorCount">{len(self.errors)}</span>
