@@ -290,6 +290,21 @@ def main() -> int:
         action="store_true",
         help="Runs one pass and exits immediately",
     )
+    parser.add_argument(
+        "--max-downloads",
+        "--maximum-downloads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum count of episodes to download in this run",
+    )
+    parser.add_argument(
+        "--folder-limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum count of local anime folders to process in this run",
+    )
 
     # Settings & Configuration Flags
     parser.add_argument(
@@ -483,6 +498,8 @@ def main() -> int:
         start_automation=is_auto,
         stream_events=is_stream,
         single_cycle=args.single_cycle,
+        maximum_downloads=args.max_downloads,
+        folder_limit=args.folder_limit,
         preferred_resolution=selected_resolution,
         ignored=cli_ignored if cli_ignored else None,
     )
