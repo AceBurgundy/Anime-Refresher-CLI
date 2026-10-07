@@ -602,7 +602,7 @@ class TestAnimeRefresherComponents(TestCase):
         self.assertIsInstance(series_identifier, int)
         series_record: Optional[Dict[str, Any]] = database_manager.get_series_by_folder_path(series_folder_path)
         self.assertIsNotNone(series_record)
-        self.assertEqual(series_record["site_session"], "a8f9c12345")
+        self.assertIsNone(series_record["site_session"])
         self.assertEqual(series_record["site_title"], "Solo Leveling")
 
         # 4. Downloaded episodes
@@ -709,6 +709,20 @@ class TestAnimeRefresherComponents(TestCase):
         self.assertIn("Dungeon ni Deai IV", html_content)
         self.assertIn("Broken Anime", html_content)
         self.assertIn("ERRORS_DATA", html_content)
+        self.assertIn("Refresh Status", html_content)
+        self.assertIn('http-equiv="refresh"', html_content)
+
+        # Also test clean state dashboard when errors are cleared
+        reporter.clear()
+        self.assertFalse(reporter.has_errors())
+        clean_generation_success: bool = reporter.write_html_report(html_path)
+        self.assertTrue(clean_generation_success)
+        self.assertTrue(html_path.exists())
+        clean_content: str = html_path.read_text(encoding="utf-8")
+        self.assertIn("All Series Synchronized", clean_content)
+        self.assertIn("0 Errors", clean_content)
+        self.assertIn("Refresh Status", clean_content)
+        self.assertIn('http-equiv="refresh"', clean_content)
 
     def test_downloader_touch_folder_metadata(self) -> None:
         """
