@@ -64,7 +64,6 @@ class AIHelper:
         "iv": "4",
         "iii": "3",
         "ii": "2",
-        "i": "1",
     }
 
     def __init__(self, host: str = OLLAMA_HOST, model: str = OLLAMA_MODEL) -> None:
@@ -441,21 +440,36 @@ class AIHelper:
         if clean_title:
             queries.append(clean_title)
 
+        # Punctuation-free variant (handles ! ? , ' " that can trip search APIs)
+        punct_clean: str = re_sub(r"[^\w\s]", " ", clean_title)
+        punct_clean = re_sub(r"\s+", " ", punct_clean).strip()
+        if punct_clean and punct_clean.lower() not in [q.lower() for q in queries]:
+            queries.append(punct_clean)
+
         # Base franchise title: strip trailing season tags, Roman numerals, and subtitle parts
         base_title: str = re_sub(
-            r"\s+(?:season\s+\d+|s\d+|\d+(?:st|nd|rd|th)\s+season|part\s+\d+|act\.\d+|cour\s+\d+)\b",
+            r"\s+(?:season\s+\d+|s\d+|\d+(?:st|nd|rd|th)\s+season|part\s+\d+|act\.?\s*\d+|cour\s+\d+)\b",
             "",
             clean_title,
             flags=IGNORECASE,
         )
         base_title: str = re_sub(
-            r"\s+(?:x|ix|viii|vii|vi|v|iv|iii|ii|i)\b\s*$", "", base_title, flags=IGNORECASE
+            r"\s+(?:x|ix|viii|vii|vi|v|iv|iii|ii)\b\s*$", "", base_title, flags=IGNORECASE
         )
+        base_title: str = re_sub(r"\s+\d{1,2}\s*$", "", base_title).strip()
         base_title: str = re_sub(r"[:\-–—]\s*.*$", "", base_title).strip()
         base_title: str = re_sub(r"\s+", " ", base_title)
 
         if base_title and base_title.lower() not in [q.lower() for q in queries]:
             queries.append(base_title)
+
+        # For very long light-novel titles, add a clean 5-word and 4-word prefix query
+        raw_words: List[str] = punct_clean.split()
+        if len(raw_words) > 6:
+            for prefix_len in (5, 4):
+                prefix_q: str = " ".join(raw_words[:prefix_len])
+                if prefix_q.lower() not in [q.lower() for q in queries]:
+                    queries.append(prefix_q)
 
         # Sub-clauses after colon/dash or 'I am / I'm'
         parts: List[str] = re_split(
@@ -471,7 +485,7 @@ class AIHelper:
         # Distinctive key phrase pruning: extract top 2-word and 3-word distinctive tokens
         tokens: List[str] = [
             word
-            for word in re_split(r"[\s_\-]+", clean_title)
+            for word in re_split(r"[\s_\-]+", punct_clean)
             if word.lower() not in self._STOPWORDS and len(word) > 1
         ]
         if len(tokens) >= 2:
@@ -485,11 +499,74 @@ class AIHelper:
 
         return queries
 
+    def extract_season_number(self, title: str) -> Optional[int]:
+        """
+        Extract an explicit season, act, part, cour, or sequel number from an anime title.
+
+        Returns None when the title does not specify a season/sequel number (Season 1 default).
+        """
+        if not title:
+            return None
+
+        cleaned: str = self._WIN_FORBIDDEN.sub(" ", title).strip()
+
+        # Explicit Season / S / Ordinal Season / Act / Part / Cour patterns
+        explicit_patterns: List[str] = [
+            r"\bseason\s*(\d{1,2})\b",
+            r"\bs(\d{1,2})\b",
+            r"\b(\d{1,2})(?:st|nd|rd|th)\s+season\b",
+            r"\bact\.?\s*(\d{1,2})\b",
+            r"\bpart\s*(\d{1,2})\b",
+            r"\bcour\s*(\d{1,2})\b",
+        ]
+        for pattern in explicit_patterns:
+            match: Optional[Match[str]] = re_search(pattern, cleaned, IGNORECASE)
+            if match:
+                return int(match.group(1))
+
+        # Trailing Roman numeral (II..X) at end of title or before a colon/dash subtitle
+        roman_match: Optional[Match[str]] = re_search(
+            r"(?:\s+)(x|ix|viii|vii|vi|v|iv|iii|ii)(?:\s*$|\s*[:\-–—])",
+            cleaned,
+            IGNORECASE,
+        )
+        if roman_match:
+            roman_token: str = roman_match.group(1).lower()
+            if roman_token in self._ROMAN_MAP:
+                return int(self._ROMAN_MAP[roman_token])
+
+        # Trailing standalone sequel integer (2..9) not preceded by 'No.' / '#' / 'Episode'
+        trailing_num_match: Optional[Match[str]] = re_search(
+            r"(?<!no\.\s)(?<!no\s)(?<!#)\s+([2-9])\s*$",
+            cleaned,
+            IGNORECASE,
+        )
+        if trailing_num_match:
+            return int(trailing_num_match.group(1))
+
+        return None
+
+    def are_seasons_compatible(self, folder_title: str, candidate_title: str) -> bool:
+        """
+        Check whether two anime titles refer to compatible seasons/parts/acts.
+        """
+        folder_season: Optional[int] = self.extract_season_number(folder_title)
+        candidate_season: Optional[int] = self.extract_season_number(candidate_title)
+
+        if folder_season is not None and candidate_season is not None:
+            return folder_season == candidate_season
+        if folder_season is not None and folder_season > 1 and candidate_season is None:
+            return False
+        if candidate_season is not None and candidate_season > 1 and folder_season is None:
+            return False
+        return True
+
     def calculate_title_similarity(self, folder_title: str, candidate_title: str) -> float:
         """
         Calculate a confidence similarity score (0.0 to 1.0) between a folder title and candidate.
 
-        Accounts for Windows symbol stripping, Roman numerals, and season normalization.
+        Accounts for Windows symbol stripping, Roman numerals, season normalization,
+        and strict season/act/part mismatch guarding.
 
         Parameters
         ----------
@@ -508,17 +585,7 @@ class AIHelper:
 
         def normalize_string(raw_string: str) -> str:
             """
-            Normalize anime title strings for uniform comparison.
-
-            Parameters
-            ----------
-            raw_string : str
-                Raw anime title string.
-
-            Returns
-            -------
-            str
-                Sanitized string with unified roman numerals, symbols, and season tags.
+            Normalize anime title strings for uniform comparison without corrupting English 'I'.
             """
             cleaned: str = self._WIN_FORBIDDEN.sub(" ", raw_string).lower()
             cleaned: str = re_sub(r"[^\w\s]", " ", cleaned)
@@ -526,14 +593,24 @@ class AIHelper:
                 cleaned: str = re_sub(rf"\b{roman_numeral}\b", arabic_numeral, cleaned)
             cleaned: str = re_sub(r"\bs(\d+)\b", r"season \1", cleaned)
             cleaned: str = re_sub(r"(\d+)(?:st|nd|rd|th)\s+season", r"season \1", cleaned)
+            cleaned: str = re_sub(r"\bact\s*(\d+)\b", r"season \1", cleaned)
             return re_sub(r"\s+", " ", cleaned).strip()
 
+        seasons_compatible: bool = self.are_seasons_compatible(folder_title, candidate_title)
         norm_folder: str = normalize_string(folder_title)
         norm_candidate: str = normalize_string(candidate_title)
 
         # Exact normalized match
         if norm_folder == norm_candidate:
-            return 1.0
+            return 1.0 if seasons_compatible else 0.35
+
+        # Reject/heavily penalize season mismatches before prefix/subset shortcuts
+        if not seasons_compatible:
+            folder_season = self.extract_season_number(folder_title)
+            candidate_season = self.extract_season_number(candidate_title)
+            if folder_season is not None and candidate_season is not None:
+                return 0.35
+            return 0.45
 
         # One is full prefix or subset of other
         if norm_folder in norm_candidate or norm_candidate in norm_folder:
@@ -570,9 +647,12 @@ class AIHelper:
         folder_title: str,
         candidates: List[Dict[str, Any]],
         threshold: float = 0.75,
+        aliases: Optional[List[str]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], float, Optional[Dict[str, Any]], float]:
         """
-        Evaluate and score all candidates from Animepahe search results.
+        Evaluate and score all candidates from Animepahe search results against the folder title
+        and any resolved metadata aliases (AniList/Jikan Romaji & synonyms), while strictly
+        enforcing season/part/act compatibility with folder_title.
 
         Parameters
         ----------
@@ -582,6 +662,8 @@ class AIHelper:
             Search result candidate dictionaries.
         threshold : float, default=0.75
             Minimum similarity score required to accept match.
+        aliases : Optional[List[str]], default=None
+            Optional list of resolved Romaji/English/synonym titles for folder_title.
 
         Returns
         -------
@@ -591,13 +673,30 @@ class AIHelper:
         if not candidates:
             return None, 0.0, None, 0.0
 
+        reference_titles: List[str] = [folder_title]
+        if aliases:
+            for alias in aliases:
+                if alias and alias.strip() and alias.strip().lower() not in [r.lower() for r in reference_titles]:
+                    reference_titles.append(alias.strip())
+
         scored_candidates: List[Tuple[Dict[str, Any], float]] = []
         for candidate in candidates:
             candidate_title: str = candidate.get("title", "")
             if not candidate_title:
                 continue
-            score: float = self.calculate_title_similarity(folder_title, candidate_title)
-            scored_candidates.append((candidate, score))
+
+            # Always enforce season compatibility against the primary folder_title
+            if not self.are_seasons_compatible(folder_title, candidate_title):
+                base_score: float = self.calculate_title_similarity(folder_title, candidate_title)
+                scored_candidates.append((candidate, base_score))
+                continue
+
+            best_ref_score: float = 0.0
+            for ref_title in reference_titles:
+                score: float = self.calculate_title_similarity(ref_title, candidate_title)
+                if score > best_ref_score:
+                    best_ref_score = score
+            scored_candidates.append((candidate, best_ref_score))
 
         if not scored_candidates:
             return None, 0.0, None, 0.0
