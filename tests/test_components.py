@@ -710,7 +710,7 @@ class TestAnimeRefresherComponents(TestCase):
         self.assertIn("Broken Anime", html_content)
         self.assertIn("ERRORS_DATA", html_content)
         self.assertIn("Refresh Status", html_content)
-        self.assertIn('http-equiv="refresh"', html_content)
+        self.assertNotIn('http-equiv="refresh"', html_content)
 
         # Also test clean state dashboard when errors are cleared
         reporter.clear()
@@ -722,7 +722,47 @@ class TestAnimeRefresherComponents(TestCase):
         self.assertIn("All Series Synchronized", clean_content)
         self.assertIn("0 Errors", clean_content)
         self.assertIn("Refresh Status", clean_content)
-        self.assertIn('http-equiv="refresh"', clean_content)
+        self.assertNotIn('http-equiv="refresh"', clean_content)
+
+    def test_unresolved_errors_persistence_and_sync(self) -> None:
+        """
+        Verify DatabaseManager unresolved errors tracking, upsert, clearance, and reporter sync.
+        """
+        db_path: Path = self.test_dir / "test_unresolved.db"
+        db: DatabaseManager = DatabaseManager(db_path)
+
+        # 1. Upsert initial errors
+        db.upsert_unresolved_error("Series A", "not_found", "No search results found")
+        db.upsert_unresolved_error("Series B", "title_mismatch", "Threshold not met", details="Candidate B")
+
+        errors = db.get_unresolved_errors()
+        self.assertEqual(len(errors), 2)
+        folders = [e["folder_name"] for e in errors]
+        self.assertIn("Series A", folders)
+        self.assertIn("Series B", folders)
+
+        # 2. Upsert again increments occurrence_count
+        db.upsert_unresolved_error("Series A", "not_found", "No search results found")
+        errors = db.get_unresolved_errors()
+        series_a = next(e for e in errors if e["folder_name"] == "Series A")
+        self.assertEqual(series_a["occurrence_count"], 2)
+
+        # 3. Clear one series upon resolution
+        db.clear_unresolved_error("Series A")
+        errors = db.get_unresolved_errors()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["folder_name"], "Series B")
+
+        # 4. Sync into ErrorReporter
+        reporter: ErrorReporter = ErrorReporter()
+        reporter.sync_unresolved_errors(errors)
+        self.assertTrue(reporter.has_errors())
+        self.assertEqual(len(reporter.errors), 1)
+        self.assertEqual(reporter.errors[0].folder_name, "Series B")
+
+        # 5. Cleanup stale folders when folder was renamed or deleted
+        db.cleanup_stale_unresolved_errors(active_folder_names={"Series C"})
+        self.assertEqual(len(db.get_unresolved_errors()), 0)
 
     def test_downloader_touch_folder_metadata(self) -> None:
         """
@@ -854,6 +894,148 @@ class TestAnimeRefresherComponents(TestCase):
             partial_path: Path = downloader.get_temp_path(filename)
             self.assertFalse(partial_path.exists())
             self.assertFalse((target_directory / filename).exists())
+
+    def test_ai_helper_roman_numeral_pronoun_i_not_corrupted(self) -> None:
+        """
+        Verify English pronoun 'I' is never rewritten as '1' during title similarity scoring.
+        """
+        helper: AIHelper = AIHelper()
+        # A title with 'I' should not be treated identically to a title with '1'
+        score_with_1: float = helper.calculate_title_similarity(
+            "Hello, I Am a Witch",
+            "Hello, 1 Am a Witch",
+        )
+        self.assertLess(score_with_1, 1.0)
+        # Roman numerals II, III, IV, V must still normalize to season numbers
+        score_roman: float = helper.calculate_title_similarity(
+            "Saga of Tanya the Evil II",
+            "Saga of Tanya the Evil 2",
+        )
+        self.assertGreaterEqual(score_roman, 0.95)
+
+    def test_ai_helper_season_mismatch_rejected(self) -> None:
+        """
+        Verify season/act/part mismatches never match Season 1 or a different season.
+        """
+        helper: AIHelper = AIHelper()
+        # Season 3 must NOT match Season 2
+        best, score, _, _ = helper.rank_and_score_candidates(
+            folder_title="That Time I Got Reincarnated as a Slime Season 3",
+            candidates=[
+                {"title": "That Time I Got Reincarnated as a Slime Season 2", "session": "s2"},
+            ],
+            threshold=0.75,
+        )
+        self.assertIsNone(best)
+
+        # Act.2 must NOT match Season 1 ('Unnamed Memory')
+        best_act, _, _, _ = helper.rank_and_score_candidates(
+            folder_title="Unnamed Memory Act.2",
+            candidates=[
+                {"title": "Unnamed Memory", "session": "s1"},
+            ],
+            threshold=0.75,
+        )
+        self.assertIsNone(best_act)
+
+        # Trailing '2' must NOT match Season 1
+        best_mob, _, _, _ = helper.rank_and_score_candidates(
+            folder_title="Trapped in a Dating Sim The World of Otome Games is Tough for Mobs 2",
+            candidates=[
+                {"title": "Trapped in a Dating Sim: The World of Otome Games is Tough for Mobs", "session": "s1"},
+            ],
+            threshold=0.75,
+        )
+        self.assertIsNone(best_mob)
+
+        # Danmachi IV must NOT match Season 1
+        best_dan, _, _, _ = helper.rank_and_score_candidates(
+            folder_title="Is It Wrong to Try to Pick Up Girls in a Dungeon IV",
+            candidates=[
+                {"title": "Is It Wrong to Try to Pick Up Girls in a Dungeon?", "session": "s1"},
+            ],
+            threshold=0.75,
+        )
+        self.assertIsNone(best_dan)
+
+        # Exact season match MUST still succeed
+        best_ok, ok_score, _, _ = helper.rank_and_score_candidates(
+            folder_title="Unnamed Memory Act.2",
+            candidates=[
+                {"title": "Unnamed Memory", "session": "s1"},
+                {"title": "Unnamed Memory Act.2", "session": "s2"},
+            ],
+            threshold=0.75,
+        )
+        self.assertIsNotNone(best_ok)
+        self.assertEqual(best_ok["session"], "s2")
+        self.assertGreaterEqual(ok_score, 0.95)
+
+    def test_ai_helper_alias_matching_with_season_guard(self) -> None:
+        """
+        Verify English folder titles match Romaji Animepahe titles when aliases are supplied,
+        while still enforcing season number consistency.
+        """
+        helper: AIHelper = AIHelper()
+        best, score, _, _ = helper.rank_and_score_candidates(
+            folder_title="The Apothecary Diaries Season 2",
+            candidates=[
+                {"title": "Kusuriya no Hitorigoto", "session": "s1"},
+                {"title": "Kusuriya no Hitorigoto 2nd Season", "session": "s2"},
+            ],
+            threshold=0.75,
+            aliases=["Kusuriya no Hitorigoto 2nd Season", "Kusuriya no Hitorigoto"],
+        )
+        self.assertIsNotNone(best)
+        self.assertEqual(best["session"], "s2")
+        self.assertGreaterEqual(score, 0.90)
+
+    def test_scraper_change_agnostic_selectors_no_brittle_ids_or_classes(self) -> None:
+        """
+        Verify scraper.py relies on semantic roles, URL patterns, and form semantics
+        rather than hardcoded site-specific CSS IDs or class names.
+        """
+        scraper_source: str = Path(__file__).resolve().parent.parent.joinpath("core", "scraper.py").read_text(encoding="utf-8")
+        forbidden_selectors: List[str] = [
+            "#downloadMenu",
+            "#pickDownload",
+            "#redirect-link",
+            ".button.is-success",
+            ".button.is-primary",
+            ".theatre-info",
+            ".episode-wrap",
+            ".episode-number",
+            ".latest-release",
+            ".dropdown-menu",
+        ]
+        found_brittle: List[str] = [sel for sel in forbidden_selectors if sel in scraper_source]
+        self.assertEqual(found_brittle, [], f"Found brittle CSS selectors in scraper.py: {found_brittle}")
+
+    def test_scraper_multitier_search_continues_when_tier1_has_wrong_candidates(self) -> None:
+        """
+        Verify search_anime_title does not stop at Tier 1 when Tier 1 returns unrelated
+        or wrong-season candidates, and instead continues to subsequent tiers / aliases.
+        """
+        state_manager: StateManager = StateManager(state_file=self.state_file)
+        scraper: AnimepaheScraper = AnimepaheScraper(state_manager=state_manager)
+        scraper._create_page = AsyncMock(return_value=object())
+        scraper._ensure_on_mirror = AsyncMock(return_value=True)
+        scraper.jitter = AsyncMock()
+        scraper._resolve_metadata_aliases = AsyncMock(return_value=["Sousou no Frieren"])
+
+        async def fake_search_api(_page: Any, query: str) -> List[Dict[str, Any]]:
+            if "Sousou no Frieren" in query:
+                return [{"title": "Sousou no Frieren", "session": "real-frieren-session"}]
+            return [{"title": "Unrelated Show XYZ", "session": "wrong-session"}]
+
+        scraper._execute_single_search_api_call = AsyncMock(side_effect=fake_search_api)
+
+        results: List[Dict[str, Any]] = asyncio_run(
+            scraper.search_anime_title("Frieren Beyond Journey's End")
+        )
+        sessions: List[str] = [item["session"] for item in results]
+        self.assertIn("real-frieren-session", sessions)
+        self.assertIn("Sousou no Frieren", getattr(scraper, "last_resolved_aliases", []))
 
 
 if __name__ == "__main__":
