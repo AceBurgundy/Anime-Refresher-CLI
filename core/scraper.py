@@ -6,7 +6,7 @@ from random import randint, random as random_float, uniform
 from re import IGNORECASE, Match, search as re_search, sub as re_sub
 from time import time as current_timestamp
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote as url_quote, urljoin
+from urllib.parse import quote as url_quote, urljoin, urlparse
 
 from httpx import AsyncClient as HttpAsyncClient, Timeout as HttpTimeout
 
@@ -188,6 +188,7 @@ class AnimepaheScraper:
         self.browser: Optional[Browser] = None
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
+        self.last_resolved_aliases: List[str] = []
 
     async def __aenter__(self) -> "AnimepaheScraper":
         """
@@ -593,9 +594,9 @@ class AnimepaheScraper:
             if not is_cf_challenge and not title.startswith("Loading"):
                 try:
                     content_check: bool = await page.evaluate('''() => {
-                        const hasAnimeContent = Boolean(document.querySelector('nav, .navbar, .theatre, .episode, #search, .theatre-info, .episode-wrap, #downloadMenu, #pickDownload'));
-                        const hasKwikContent = Boolean(document.querySelector('form button, button[type="submit"], .button.is-success, .button.is-primary, a.button, .box, input[type="submit"]'));
-                        return hasAnimeContent || hasKwikContent;
+                        const hasSemanticNav = Boolean(document.querySelector('nav, header, main, a[href*="/play/"], a[href*="/anime/"], input[type="search"], input[name="q"]'));
+                        const hasActionableControl = Boolean(document.querySelector('form button, form input[type="submit"], button[type="submit"], a[href*="/f/"], a[href*="pahe.win"], a[href*="kwik"]'));
+                        return hasSemanticNav || hasActionableControl;
                     }''')
                     if content_check:
                         logger.debug(f"Cloudflare verification cleared (Title: '{title}')")
@@ -679,9 +680,14 @@ class AnimepaheScraper:
                 response: Optional[Any] = await page.goto(url, wait_until="domcontentloaded", timeout=12000)
                 passed: bool = await self._handle_cloudflare_if_present(page, max_wait=15)
                 if passed:
-                    self.active_base_url = url
+                    final_url: str = page.url or url
+                    parsed_origin = urlparse(final_url)
+                    if parsed_origin.netloc and "animepahe" in parsed_origin.netloc.lower():
+                        self.active_base_url = f"{parsed_origin.scheme}://{parsed_origin.netloc}"
+                    else:
+                        self.active_base_url = url
                     logger.info(f"Selected active Animepahe mirror: {self.active_base_url}")
-                    return url
+                    return self.active_base_url
                 else:
                     logger.debug(f"Mirror {url} did not clear challenge in 15s. Probing next mirror...")
             except Exception as error:
@@ -721,7 +727,12 @@ class AnimepaheScraper:
         try:
             logger.info(f"Probing rotated mirror {self.active_base_url}...")
             page, _ = await self._safe_goto(self.active_base_url, wait_until="domcontentloaded", timeout=15000)
-            await self._handle_cloudflare_if_present(page, max_wait=15)
+            passed: bool = await self._handle_cloudflare_if_present(page, max_wait=15)
+            if passed:
+                final_url: str = page.url or self.active_base_url
+                parsed_origin = urlparse(final_url)
+                if parsed_origin.netloc and "animepahe" in parsed_origin.netloc.lower():
+                    self.active_base_url = f"{parsed_origin.scheme}://{parsed_origin.netloc}"
         except Exception as error:
             logger.warning(f"Error during mirror switch probe to {self.active_base_url}: {error}")
 
@@ -787,19 +798,21 @@ class AnimepaheScraper:
                         })
                     continue
 
-                # Strategy 2: DOM fallback
-                logger.debug("Parsing DOM for latest releases...")
+                # Strategy 2: Change-agnostic semantic DOM fallback (URL-pattern driven, no CSS class/ID reliance)
+                logger.debug("Parsing semantic DOM links for latest releases...")
                 dom_items: List[Dict[str, str]] = await page.evaluate('''() => {
                     const results = [];
-                    const cards = document.querySelectorAll('.episode-wrap, .episode, .latest-release');
-                    cards.forEach(card => {
-                        const titleEl = card.querySelector('.episode-title, .title a, h2 a, a[title]');
-                        const playEl = card.querySelector('.play, a.play, a[href*="/play/"]');
-                        const epEl = card.querySelector('.episode-number, .episode-num');
+                    const seenHrefs = new Set();
+                    const playLinks = document.querySelectorAll('a[href*="/play/"]');
+                    playLinks.forEach(anchor => {
+                        const playHref = anchor.getAttribute('href') || '';
+                        if (!playHref || seenHrefs.has(playHref)) return;
+                        seenHrefs.add(playHref);
 
-                        let title = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent.trim()) : '';
-                        let playHref = playEl ? playEl.getAttribute('href') : (titleEl ? titleEl.getAttribute('href') : '');
-                        let epText = epEl ? epEl.textContent.trim() : '';
+                        const container = anchor.closest('article, li, section, div') || anchor;
+                        const headingEl = container.querySelector('h1, h2, h3, h4, a[title]');
+                        let title = (anchor.getAttribute('title') || (headingEl ? (headingEl.getAttribute('title') || headingEl.textContent.trim()) : '') || anchor.textContent.trim()).trim();
+                        let epText = (container.textContent || anchor.textContent || '').trim();
 
                         if (title && playHref) {
                             results.push({
@@ -874,7 +887,7 @@ class AnimepaheScraper:
 
     async def _ensure_on_mirror(self, page: Page, allow_rotate: bool = True) -> bool:
         """
-        Ensures the page is currently navigated to the active Animepahe mirror with Cloudflare cleared.
+        Ensures the page is currently navigated to an active Animepahe mirror with Cloudflare cleared.
 
         Parameters
         ----------
@@ -892,14 +905,26 @@ class AnimepaheScraper:
             current_url: str = page.url or ""
             current_title: str = ""
             try:
-                current_title: str = await page.title()
+                current_title = await page.title()
             except Exception:
                 pass
+
+            parsed_current = urlparse(current_url)
+            is_on_any_animepahe = bool(
+                parsed_current.netloc and "animepahe" in parsed_current.netloc.lower()
+            )
+
+            # If already on an animepahe mirror domain, sync active_base_url with the actual domain
+            if is_on_any_animepahe:
+                current_origin = f"{parsed_current.scheme}://{parsed_current.netloc}"
+                if current_origin != self.active_base_url:
+                    logger.debug(f"Syncing active_base_url to actual origin: {current_origin}")
+                    self.active_base_url = current_origin
 
             needs_nav: bool = (
                 not current_url
                 or current_url == "about:blank"
-                or not current_url.startswith(self.active_base_url)
+                or not is_on_any_animepahe
                 or "__cf_chl" in current_url
                 or "Loading" in current_title
                 or "Just a moment" in current_title
@@ -911,7 +936,12 @@ class AnimepaheScraper:
                 page, _ = await self._safe_goto(self.active_base_url, wait_until="commit", timeout=20000)
                 self.page = page
                 passed: bool = await self._handle_cloudflare_if_present(page, max_wait=25)
-                if not passed and allow_rotate and len(self.base_urls) > 1:
+                if passed:
+                    final_url: str = page.url or self.active_base_url
+                    p = urlparse(final_url)
+                    if p.netloc and "animepahe" in p.netloc.lower():
+                        self.active_base_url = f"{p.scheme}://{p.netloc}"
+                elif allow_rotate and len(self.base_urls) > 1:
                     logger.warning(f"Active mirror {self.active_base_url} blocked by Cloudflare. Rotating mirror...")
                     await self.rotate_mirror()
                     return await self._ensure_on_mirror(self.page or page, allow_rotate=False)
@@ -922,7 +952,7 @@ class AnimepaheScraper:
             return False
 
     async def _execute_single_search_api_call(
-        self, page: Page, query_str: str, allow_retry: bool = True
+        self, page: Page, query_str: str, max_retries: int = 2
     ) -> List[Dict[str, Any]]:
         """
         Executes a single search API request against Animepahe via browser page evaluate.
@@ -933,71 +963,84 @@ class AnimepaheScraper:
             Playwright page instance.
         query_str : str
             Query string to search.
-        allow_retry : bool, default True
-            Whether a single retry is permitted on challenge or rate limit.
+        max_retries : int, default 2
+            Maximum retry attempts on rate limiting (429) or transient challenges.
 
         Returns
         -------
         list of dict of str to Any
             List of matching anime dictionaries returned by API.
         """
-        try:
-            target_page: Page = self.page if (self.page and not self.page.is_closed()) else page
-            on_mirror: bool = await self._ensure_on_mirror(target_page)
-            if not on_mirror:
-                logger.warning(f"Active mirror {self.active_base_url} is not accessible for search API")
-                return []
-            active_page: Page = self.page if (self.page and not self.page.is_closed()) else target_page
-            eval_result: Any = await asyncio_wait_for(
-                active_page.evaluate('''async (queryTitle) => {
-                    const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(), 8000);
-                    try {
-                        const res = await fetch('/api?m=search&q=' + encodeURIComponent(queryTitle), {
-                            signal: controller.signal,
-                            headers: { 'Accept': 'application/json' }
-                        });
-                        clearTimeout(timeoutId);
-                        if (res.ok) {
-                            const json = await res.json();
-                            return { status: res.status, data: json.data || [] };
+        for attempt in range(max_retries + 1):
+            try:
+                target_page: Page = self.page if (self.page and not self.page.is_closed()) else page
+                on_mirror: bool = await self._ensure_on_mirror(target_page)
+                if not on_mirror:
+                    logger.warning(f"Active mirror {self.active_base_url} is not accessible for search API")
+                    return []
+                active_page: Page = self.page if (self.page and not self.page.is_closed()) else target_page
+                eval_result: Any = await asyncio_wait_for(
+                    active_page.evaluate('''async (queryTitle) => {
+                        const controller = new AbortController();
+                        const timeoutId = setTimeout(() => controller.abort(), 8000);
+                        try {
+                            const res = await fetch('/api?m=search&q=' + encodeURIComponent(queryTitle), {
+                                signal: controller.signal,
+                                headers: { 'Accept': 'application/json' }
+                            });
+                            clearTimeout(timeoutId);
+                            if (res.ok) {
+                                const json = await res.json();
+                                return { status: res.status, data: json.data || [] };
+                            }
+                            return { status: res.status, error: 'HTTP ' + res.status };
+                        } catch (e) {
+                            clearTimeout(timeoutId);
+                            return { status: 0, error: e.toString() };
                         }
-                        return { status: res.status, error: 'HTTP ' + res.status };
-                    } catch (e) {
-                        clearTimeout(timeoutId);
-                        return { status: 0, error: e.toString() };
-                    }
-                }''', query_str),
-                timeout=12.0
-            )
+                    }''', query_str),
+                    timeout=12.0
+                )
 
-            if isinstance(eval_result, dict):
-                status: int = eval_result.get("status", 0)
-                if status == 429:
-                    logger.warning(f"Search API returned status 429 (Rate Limited) on {self.active_base_url} for '{query_str}'.")
-                    if allow_retry:
-                        logger.info("Applying rate-limit cooldown (3s-5s) and rotating mirror...")
-                        await self.jitter(3.0, 5.0)
-                        await self.rotate_mirror()
-                        fresh_page: Page = await self._create_page()
-                        self.page = fresh_page
-                        return await self._execute_single_search_api_call(fresh_page, query_str, allow_retry=False)
-                elif status in (403, 503, 520):
-                    logger.warning(f"Search API returned status {status} (Cloudflare challenge suspected). Waiting for clearance...")
-                    passed: bool = await self._handle_cloudflare_if_present(active_page, max_wait=20)
-                    if passed and allow_retry:
-                        return await self._execute_single_search_api_call(active_page, query_str, allow_retry=False)
-                data: Optional[List[Dict[str, Any]]] = eval_result.get("data")
-                if data is not None:
-                    return data
-                if eval_result.get("error"):
-                    logger.debug(f"Search API returned error for '{query_str}': {eval_result.get('error')}")
-            elif isinstance(eval_result, list):
-                return eval_result
-            return []
-        except Exception as error:
-            logger.debug(f"Search API error for '{query_str}': {error}")
-            return []
+                if isinstance(eval_result, dict):
+                    status: int = eval_result.get("status", 0)
+                    if status == 429:
+                        logger.warning(
+                            f"Search API returned status 429 (Rate Limited) on {self.active_base_url} for '{query_str}' (attempt {attempt + 1}/{max_retries + 1})."
+                        )
+                        if attempt < max_retries:
+                            logger.info("Applying rate-limit cooldown (4.0s-6.5s) on active session...")
+                            await self.jitter(4.0, 6.5)
+                            continue
+                        else:
+                            logger.warning(f"Search API rate limit persisted after {max_retries} retries for '{query_str}'.")
+                            return []
+                    elif status in (403, 503, 520):
+                        logger.warning(f"Search API returned status {status} (Cloudflare challenge suspected). Waiting for clearance...")
+                        passed: bool = await self._handle_cloudflare_if_present(active_page, max_wait=20)
+                        if passed and attempt < max_retries:
+                            await self.jitter(1.0, 2.0)
+                            continue
+                        elif not passed and attempt < max_retries:
+                            await self.rotate_mirror()
+                            continue
+                        return []
+
+                    data: Optional[List[Dict[str, Any]]] = eval_result.get("data")
+                    if data is not None:
+                        return data
+                    if eval_result.get("error"):
+                        logger.debug(f"Search API returned error for '{query_str}': {eval_result.get('error')}")
+                elif isinstance(eval_result, list):
+                    return eval_result
+                return []
+            except Exception as error:
+                logger.debug(f"Search API error for '{query_str}' (attempt {attempt + 1}): {error}")
+                if attempt < max_retries:
+                    await self.jitter(1.5, 3.0)
+                    continue
+                return []
+        return []
 
     async def _resolve_metadata_aliases(self, english_title: str) -> List[str]:
         """
@@ -1078,13 +1121,24 @@ class AnimepaheScraper:
             List of matched anime candidate dictionaries from Animepahe API.
         """
         page: Page = await self._create_page()
+        self.last_resolved_aliases = []
+        accumulated: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+
+        def merge_candidates(new_items: List[Dict[str, Any]]) -> None:
+            for item in new_items:
+                key: str = str(item.get("session") or item.get("title") or "").strip()
+                if key and key not in seen_keys:
+                    seen_keys.add(key)
+                    accumulated.append(item)
+
         try:
             on_mirror: bool = await self._ensure_on_mirror(page)
             if not on_mirror:
                 logger.warning(f"Active mirror {self.active_base_url} is not accessible for search")
                 return []
 
-            # Tier 1 - 3: Progressive decomposed queries
+            # Tier 1 - 3: Progressive decomposed queries (stop early only on strong, season-compatible match)
             queries: List[str] = self.ai_helper.decompose_search_queries(title)
             for tier_index, query_candidate in enumerate(queries, start=1):
                 if tier_index > 1:
@@ -1094,25 +1148,53 @@ class AnimepaheScraper:
                 results: List[Dict[str, Any]] = await self._execute_single_search_api_call(active_page, query_candidate)
                 if results:
                     logger.debug(f"[Search Tier {tier_index}] Found {len(results)} candidate(s) for query: '{query_candidate}'")
-                    return results
+                    merge_candidates(results)
+                    best_match, best_score, _, _ = self.ai_helper.rank_and_score_candidates(
+                        folder_title=title,
+                        candidates=accumulated,
+                        threshold=0.80,
+                    )
+                    if best_match and best_score >= 0.80:
+                        return accumulated
 
-            # Tier 4: Metadata alias bridge (AniList + Jikan synonyms)
+            # Tier 4: Metadata alias bridge (AniList + Jikan Romaji/synonyms)
             aliases: List[str] = await self._resolve_metadata_aliases(title)
+            self.last_resolved_aliases = aliases
             if aliases:
+                # Re-check already accumulated candidates against newly resolved aliases first
+                if accumulated:
+                    best_alias_match, alias_score, _, _ = self.ai_helper.rank_and_score_candidates(
+                        folder_title=title,
+                        candidates=accumulated,
+                        threshold=0.80,
+                        aliases=aliases,
+                    )
+                    if best_alias_match and alias_score >= 0.80:
+                        return accumulated
+
                 for alias_item in aliases:
-                    for alias_query in self.ai_helper.decompose_search_queries(alias_item):
+                    for alias_query in self.ai_helper.decompose_search_queries(alias_item)[:3]:
                         await self.jitter(0.3, 0.7)
                         logger.debug(f"[Search Tier 4 Alias] Querying Animepahe with alias query: '{alias_query}'")
                         active_page = self.page if (self.page and not self.page.is_closed()) else page
                         alias_results: List[Dict[str, Any]] = await self._execute_single_search_api_call(active_page, alias_query)
                         if alias_results:
-                            return alias_results
+                            merge_candidates(alias_results)
+                            best_alias_match, alias_score, _, _ = self.ai_helper.rank_and_score_candidates(
+                                folder_title=title,
+                                candidates=accumulated,
+                                threshold=0.80,
+                                aliases=aliases,
+                            )
+                            if best_alias_match and alias_score >= 0.80:
+                                return accumulated
 
-            logger.debug(f"All progressive search tiers yielded 0 results for '{title}'")
-            return []
+            if not accumulated:
+                logger.debug(f"All progressive search tiers yielded 0 results for '{title}'")
+            return accumulated
         except Exception as error:
             logger.error(f"Error executing search queries for '{title}': {error}")
-            return []
+            return accumulated
 
     def _select_preferred_source(
         self,
@@ -1270,9 +1352,9 @@ class AnimepaheScraper:
                 current_page: int = 1
                 while current_page <= 15:
                     api_data: Optional[Dict[str, Any]] = None
-                    for attempt in range(2):
+                    for attempt in range(3):
                         try:
-                            api_data: Optional[Dict[str, Any]] = await asyncio_wait_for(
+                            eval_res: Any = await asyncio_wait_for(
                                 page.evaluate(f'''async () => {{
                                     const controller = new AbortController();
                                     const timeoutId = setTimeout(() => controller.abort(), 6000);
@@ -1282,16 +1364,30 @@ class AnimepaheScraper:
                                             headers: {{ 'Accept': 'application/json' }}
                                         }});
                                         clearTimeout(timeoutId);
-                                        if (res.ok) return await res.json();
+                                        if (res.ok) {{
+                                            const json = await res.json();
+                                            return {{ status: res.status, data: json }};
+                                        }}
+                                        return {{ status: res.status }};
                                     }} catch (e) {{}}
-                                    return null;
+                                    return {{ status: 0 }};
                                 }}'''),
                                 timeout=10.0
                             )
-                            if api_data:
-                                break
-                        except Exception:
-                            await asyncio_sleep(0.5)
+                            if isinstance(eval_res, dict):
+                                status_code: int = eval_res.get("status", 0)
+                                if status_code == 429:
+                                    logger.warning(
+                                        f"Release API rate limited (429) for '{anime_session}' page {current_page} (attempt {attempt + 1}/3). Backing off..."
+                                    )
+                                    await self.jitter(3.5, 5.0)
+                                    continue
+                                api_data = eval_res.get("data")
+                                if api_data:
+                                    break
+                        except Exception as error:
+                            logger.debug(f"Release API eval exception: {error}")
+                            await asyncio_sleep(1.0)
 
                     if not api_data or not api_data.get("data"):
                         break
@@ -1299,9 +1395,12 @@ class AnimepaheScraper:
                     episode_item: Dict[str, Any]
                     for episode_item in api_data.get("data", []):
                         episode_value: Any = episode_item.get("episode", 0)
-                        session_value: str = str(episode_item.get("session", ""))
-                        if str(episode_value).isdigit() and session_value:
-                            episode_number: int = int(episode_value)
+                        session_value: str = str(episode_item.get("session", "")).strip()
+                        try:
+                            episode_number: int = int(float(str(episode_value).strip()))
+                        except (ValueError, TypeError):
+                            continue
+                        if session_value:
                             episode_play_url: str = urljoin(self.active_base_url, f"/play/{anime_session}/{session_value}")
                             episodes[episode_number] = episode_play_url
 
@@ -1309,6 +1408,7 @@ class AnimepaheScraper:
                     if current_page >= last_page:
                         break
                     current_page += 1
+                    await self.jitter(0.5, 1.2)
 
                 if episodes:
                     logger.info(f"Retrieved {len(episodes)} total episodes for session '{anime_session}' via API.")
@@ -1323,24 +1423,20 @@ class AnimepaheScraper:
             await self._handle_cloudflare_if_present(page, max_wait=20)
             await self.jitter(0.5, 1.5)
 
-            # Extract show title from DOM
+            # Extract show title from semantic heading / anime link (no brittle CSS classes)
             show_info: Dict[str, str] = await page.evaluate('''() => {
-                const infoContainer = document.querySelector('.theatre-info');
                 let showTitle = '';
                 let showHref = '';
 
-                if (infoContainer) {
-                    const anchor = infoContainer.querySelector('h1 a, h2 a, a[href*="/anime/"]');
-                    if (anchor) {
-                        showTitle = anchor.getAttribute('title') || anchor.textContent.trim();
-                        showHref = anchor.getAttribute('href') || '';
-                    }
+                const headingAnchor = document.querySelector('h1 a[href*="/anime/"], h2 a[href*="/anime/"], a[href*="/anime/"]');
+                if (headingAnchor) {
+                    showTitle = (headingAnchor.getAttribute('title') || headingAnchor.textContent || '').trim();
+                    showHref = headingAnchor.getAttribute('href') || '';
                 }
-                if (!showHref) {
-                    const fallbackAnchor = document.querySelector('h1 a, .nav-item a[href*="/anime/"]');
-                    if (fallbackAnchor) {
-                        showTitle = fallbackAnchor.getAttribute('title') || fallbackAnchor.textContent.trim();
-                        showHref = fallbackAnchor.getAttribute('href') || '';
+                if (!showTitle) {
+                    const heading = document.querySelector('h1, h2');
+                    if (heading) {
+                        showTitle = (heading.textContent || '').trim();
                     }
                 }
                 return { title: showTitle, href: showHref };
@@ -1351,18 +1447,16 @@ class AnimepaheScraper:
 
             episodes_dom: Dict[str, str] = await page.evaluate('''() => {
                 const epMap = {};
-                const epElements = document.querySelectorAll('.episode-list .episode, .episode-wrap, .episode, a[href*="/play/"]');
-                epElements.forEach(el => {
-                    const numEl = el.querySelector('.episode-number, .episode-num, .episode-title');
-                    const playLink = el.tagName === 'A' ? el : el.querySelector('a[href*="/play/"]');
-
-                    let numText = numEl ? numEl.textContent.trim() : el.textContent.trim();
-                    let href = playLink ? playLink.getAttribute('href') : '';
-
-                    if (href) {
-                        const m = numText.match(/(\\d+)/);
-                        if (m) {
-                            const epNum = parseInt(m[1], 10);
+                const playAnchors = document.querySelectorAll('a[href*="/play/"]');
+                playAnchors.forEach(anchor => {
+                    const href = anchor.getAttribute('href') || '';
+                    if (!href) return;
+                    const container = anchor.closest('article, li, section, div') || anchor;
+                    const numText = (anchor.textContent || container.textContent || '').trim();
+                    const m = numText.match(/(\\d+)/);
+                    if (m) {
+                        const epNum = parseInt(m[1], 10);
+                        if (!epMap[epNum]) {
                             epMap[epNum] = href;
                         }
                     }
@@ -1427,21 +1521,45 @@ class AnimepaheScraper:
             except Exception:
                 pass
 
-            # Check if a redirect/continue button is clickable (countdown finished)
+            # Semantically detect actionable Continue/Download/Proceed control (no brittle IDs/classes)
             try:
-                redirect_btn: Optional[ElementHandle] = await page.query_selector(
-                    "#redirect-link, a.btn, a.btn-primary, button.btn-primary, a:has-text('Continue'), a:has-text('Download'), .btn-download, a[href*='/f/']"
-                )
-                if redirect_btn:
-                    is_visible: bool = await redirect_btn.is_visible()
-                    if is_visible:
-                        href: Optional[str] = await redirect_btn.get_attribute("href")
-                        if href and (href.startswith("http") or "/f/" in href):
-                            logger.debug(f"State observer detected actionable redirect button: {href}")
-                            page, _ = await self._safe_goto(href, wait_until="commit", timeout=45000)
-                            return page, page.url or href
-                        else:
-                            await redirect_btn.click(timeout=1500)
+                action_info: Optional[Dict[str, Any]] = await page.evaluate(r'''() => {
+                    const candidates = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+                    for (const el of candidates) {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        const text = (el.textContent || el.getAttribute('aria-label') || '').trim();
+                        const href = el.getAttribute('href') || '';
+                        const isTargetHref = href && (/\/f\/[a-zA-Z0-9]+/.test(href) || /kwik\.[a-z]+/i.test(href));
+                        const isActionText = /^(continue|proceed|download|skip|go\s+to\s+link)/i.test(text);
+                        if (isTargetHref || (isActionText && (href.startsWith('http') || el.tagName === 'BUTTON'))) {
+                            return { href: href, text: text, clickable: true };
+                        }
+                    }
+                    return null;
+                }''')
+                if action_info:
+                    href: str = str(action_info.get("href") or "")
+                    if href and (href.startswith("http") or "/f/" in href):
+                        logger.debug(f"Semantic state observer detected redirect destination: {href}")
+                        page, _ = await self._safe_goto(href, wait_until="commit", timeout=45000)
+                        return page, page.url or href
+                    else:
+                        clicked: bool = await page.evaluate(r'''() => {
+                            const candidates = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+                            for (const el of candidates) {
+                                const rect = el.getBoundingClientRect();
+                                if (rect.width <= 0 || rect.height <= 0) continue;
+                                const text = (el.textContent || el.getAttribute('aria-label') || '').trim();
+                                if (/^(continue|proceed|download|skip)/i.test(text)) {
+                                    el.click();
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }''')
+                        if clicked:
+                            await asyncio_sleep(1.0)
             except Exception:
                 pass
 
@@ -1517,77 +1635,66 @@ class AnimepaheScraper:
             await self._handle_cloudflare_if_present(page, max_wait=30)
             await self.jitter(1.0, 2.0)
 
-            # Wait for and click #downloadMenu button to open #pickDownload
-            menu_button: Optional[ElementHandle] = None
-            for _ in range(2):
-                try:
-                    menu_button: Optional[ElementHandle] = await page.wait_for_selector(
-                        "#downloadMenu, button.dropdown-toggle, .download",
-                        timeout=18000,
-                    )
-                    if menu_button:
-                        break
-                except Exception:
-                    await self._handle_cloudflare_if_present(page, max_wait=10)
-
-            if not menu_button:
-                logger.error(
-                    f"Download menu button not found on play page for '{anime_title}' Ep {episode_num}"
-                )
-                return False
-
-            logger.debug("Clicking #downloadMenu dropdown button...")
-            try:
-                await menu_button.click()
-            except Exception as click_error:
-                logger.debug(
-                    f"Direct click on #downloadMenu failed ({click_error}). Dispatching JS click..."
-                )
-                await page.evaluate(
-                    """() => {
-                    const dropdown_element = document.querySelector('#downloadMenu, button.dropdown-toggle, .download');
-                    if (dropdown_element) dropdown_element.click();
-                }"""
-                )
-
-            # Poll for #pickDownload options with JS click fallback
-            download_options: List[Dict[str, str]] = []
-            for poll_index in range(8):
-                await asyncio_sleep(0.75)
-                download_options: List[Dict[str, str]] = await page.evaluate(
+            # Change-agnostic semantic discovery of download options (process-driven, zero CSS class/ID reliance)
+            async def extract_semantic_download_links() -> List[Dict[str, str]]:
+                return await page.evaluate(
                     r"""() => {
-                    const containers = document.querySelectorAll('#pickDownload, .dropdown-menu');
                     const results = [];
-                    containers.forEach(container => {
-                        container.querySelectorAll('a').forEach(anchor => {
-                            const text = anchor.textContent.trim();
-                            const href = anchor.getAttribute('href');
-                            if (text && href && (href.startsWith('http') || href.includes('pahe.win') || href.includes('/f/') || /\d+p/.test(text))) {
+                    const seen = new Set();
+                    const anchors = document.querySelectorAll('a[href]');
+                    anchors.forEach(anchor => {
+                        const text = (anchor.textContent || anchor.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+                        const href = (anchor.getAttribute('href') || '').trim();
+                        if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+                        const isDownloadHost = /pahe\.win|kwik\.[a-z]+|\/f\/[a-zA-Z0-9]+/i.test(href);
+                        const hasQualityTag = /\b\d{3,4}p\b/i.test(text);
+                        if (text && (isDownloadHost || (hasQualityTag && href.startsWith('http')))) {
+                            const key = `${text}|${href}`;
+                            if (!seen.has(key)) {
+                                seen.add(key);
                                 results.push({ text: text, href: href });
                             }
-                        });
+                        }
                     });
                     return results;
                 }"""
                 )
-                if download_options:
-                    break
-                logger.debug(
-                    f"Poll {poll_index + 1}/8: #pickDownload empty, dispatching JS click fallback..."
+
+            async def trigger_semantic_download_menu() -> bool:
+                return await page.evaluate(
+                    r"""() => {
+                    const controls = Array.from(document.querySelectorAll('button, [role="button"], a'));
+                    for (const el of controls) {
+                        const text = (el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+                        if (/\bdownload\b/i.test(text) && !/\b\d{3,4}p\b/i.test(text)) {
+                            el.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
                 )
-                try:
-                    await page.evaluate(
-                        """() => {
-                        const menu = document.querySelector('#downloadMenu');
-                        if (menu) menu.click();
-                    }"""
+
+            # 1. Check if download links are already rendered in DOM without clicking
+            download_options: List[Dict[str, str]] = await extract_semantic_download_links()
+
+            # 2. If not yet visible/populated, semantically trigger the Download control and poll
+            if not download_options:
+                for poll_index in range(8):
+                    triggered: bool = await trigger_semantic_download_menu()
+                    if not triggered and poll_index == 0:
+                        await self._handle_cloudflare_if_present(page, max_wait=10)
+                    await asyncio_sleep(0.75)
+                    download_options = await extract_semantic_download_links()
+                    if download_options:
+                        break
+                    logger.debug(
+                        f"Poll {poll_index + 1}/8: Waiting for semantic download links to populate..."
                     )
-                except Exception:
-                    pass
 
             if not download_options:
                 logger.error(
-                    f"No download options found in dropdown for '{anime_title}' Ep {episode_num}"
+                    f"No download options found on play page for '{anime_title}' Ep {episode_num}"
                 )
                 await self._reset_page()
                 return False
@@ -1654,8 +1761,8 @@ class AnimepaheScraper:
                 f"Triggering browser download resolution for temporary target: {temp_target_file}"
             )
             download_selector: str = (
-                "form button, button[type='submit'], .button.is-success, .button.is-primary, "
-                "a.button, input[type='submit'], button:has-text('Download'), .btn-download, button"
+                "form button[type='submit'], form input[type='submit'], form button, "
+                "button[type='submit'], input[type='submit'], button:has-text('Download'), a:has-text('Download')"
             )
 
             submit_element: Optional[ElementHandle] = None
