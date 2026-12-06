@@ -101,10 +101,22 @@ class DatabaseManager:
                     notes TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS unresolved_errors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    folder_name TEXT UNIQUE NOT NULL,
+                    error_type TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    details TEXT,
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    occurrence_count INTEGER DEFAULT 1
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_series_folder_path ON anime_series(folder_path);
                 CREATE INDEX IF NOT EXISTS idx_series_folder_name ON anime_series(folder_name);
                 CREATE INDEX IF NOT EXISTS idx_series_site_session ON anime_series(site_session);
                 CREATE INDEX IF NOT EXISTS idx_episodes_series_ep ON downloaded_episodes(series_id, episode_number);
+                CREATE INDEX IF NOT EXISTS idx_unresolved_folder ON unresolved_errors(folder_name);
             """)
             cursor.execute("UPDATE anime_series SET site_session = NULL WHERE site_session IS NOT NULL")
             connection.commit()
@@ -629,4 +641,93 @@ class DatabaseManager:
             connection.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('legacy_files_migrated', '1')"
             )
+            connection.commit()
+
+    def upsert_unresolved_error(
+        self, folder_name: str, error_type: str, message: str, details: str = ""
+    ) -> None:
+        """
+        Record or increment an unresolved series error.
+
+        Parameters
+        ----------
+        folder_name : str
+            Name of the local series folder.
+        error_type : str
+            Category of error (e.g. 'not_found', 'title_mismatch', 'search_timeout', 'download_failed').
+        message : str
+            Summary description of the error.
+        details : str, default ""
+            Diagnostic traceback, candidate title, or detail text.
+        """
+        with self._get_connection() as connection:
+            now: str = datetime.now(timezone.utc).isoformat()
+            connection.execute(
+                """
+                INSERT INTO unresolved_errors (
+                    folder_name, error_type, message, details, first_seen, last_seen, occurrence_count
+                ) VALUES (?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(folder_name) DO UPDATE SET
+                    error_type = excluded.error_type,
+                    message = excluded.message,
+                    details = excluded.details,
+                    last_seen = excluded.last_seen,
+                    occurrence_count = unresolved_errors.occurrence_count + 1
+            """,
+                (folder_name, error_type, message, details, now, now),
+            )
+            connection.commit()
+
+    def clear_unresolved_error(self, folder_name: str) -> None:
+        """
+        Clear unresolved error for a series upon successful resolution/sync.
+
+        Parameters
+        ----------
+        folder_name : str
+            Name of the resolved series folder.
+        """
+        with self._get_connection() as connection:
+            connection.execute(
+                "DELETE FROM unresolved_errors WHERE folder_name = ?", (folder_name,)
+            )
+            connection.commit()
+
+    def get_unresolved_errors(self) -> List[Dict[str, Any]]:
+        """
+        Retrieve all currently unresolved series errors sorted by last_seen descending.
+
+        Returns
+        -------
+        List[Dict[str, Any]]
+            List of unresolved error dictionaries.
+        """
+        with self._get_connection() as connection:
+            cursor: Cursor = connection.execute(
+                """
+                SELECT folder_name, error_type, message, details, first_seen, last_seen, occurrence_count
+                FROM unresolved_errors
+                ORDER BY last_seen DESC
+            """
+            )
+            rows: List[Row] = cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    def cleanup_stale_unresolved_errors(self, active_folder_names: Set[str]) -> None:
+        """
+        Remove unresolved errors for series folders that have been renamed or deleted locally.
+
+        Parameters
+        ----------
+        active_folder_names : Set[str]
+            Set of currently existing active series folder names.
+        """
+        with self._get_connection() as connection:
+            cursor: Cursor = connection.execute("SELECT folder_name FROM unresolved_errors")
+            tracked_folders: List[str] = [row[0] for row in cursor.fetchall()]
+            for folder in tracked_folders:
+                if folder not in active_folder_names:
+                    connection.execute(
+                        "DELETE FROM unresolved_errors WHERE folder_name = ?", (folder,)
+                    )
             connection.commit()

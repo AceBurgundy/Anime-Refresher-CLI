@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from json import dumps as json_dumps
 from logging import Logger, getLogger
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
 
 from core.safety import safety_guard
@@ -174,6 +174,55 @@ class ErrorReporter:
         )
         self.errors.append(entry)
 
+    def sync_unresolved_errors(
+        self, unresolved_list: List[Dict[str, Any]], base_url: str = "https://animepahe.pw"
+    ) -> None:
+        """
+        Synchronize cumulative persistent unresolved errors from database into the report.
+
+        Parameters
+        ----------
+        unresolved_list : List[Dict[str, Any]]
+            List of unresolved error dictionaries from DatabaseManager.
+        base_url : str, default "https://animepahe.pw"
+            Base URL of the active search mirror.
+        """
+        self.errors.clear()
+        for item in unresolved_list:
+            folder: str = item.get("folder_name", "")
+            err_type: str = item.get("error_type", "unknown")
+            msg: str = item.get("message", "")
+            details: str = item.get("details", "")
+            last_seen: str = item.get("last_seen", "")
+            count: int = item.get("occurrence_count", 1)
+            search_url: str = f"{base_url.rstrip('/')}/?q={quote_plus(folder)}"
+
+            if err_type == "download_failed":
+                suggestion: str = "Check storage space or retry downloading."
+            elif err_type in ("search_timeout", "catalog_fetch_error"):
+                suggestion: str = "Mirror or network was delayed/blocked. Will retry automatically."
+            elif err_type == "title_mismatch":
+                suggestion: str = f"Please rename the folder to '{details}' or check the official site title."
+            else:
+                suggestion: str = "Please check Animepahe to find the exact official Japanese or English title and rename the folder."
+
+            display_msg: str = msg
+            if count > 1 and f"(Seen {count} times)" not in msg:
+                display_msg = f"{msg} (Seen {count} times)"
+
+            entry: AnimeErrorEntry = AnimeErrorEntry(
+                folder_name=folder,
+                search_query=folder,
+                closest_candidate=details or ("N/A" if err_type != "title_mismatch" else "None found"),
+                similarity_score=0.0,
+                error_type=err_type,
+                human_message=display_msg,
+                suggested_action=suggestion,
+                animepahe_search_url=search_url,
+                timestamp=last_seen or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            )
+            self.errors.append(entry)
+
     def write_html_report(self, output_path: Path) -> bool:
         """
         Render errors.html with an interactive dashboard and embedded JSON data.
@@ -204,7 +253,6 @@ class ErrorReporter:
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
-    <meta http-equiv="refresh" content="30">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Anime Refresher - All Series Synchronized</title>
     <style>
@@ -306,8 +354,7 @@ class ErrorReporter:
             <button class="btn-reload" onclick="location.reload(true)">↻ Refresh Status</button>
         </div>
         <div class="meta">
-            Last Synchronized: {now_str}<br>
-            <span style="font-size: 0.8rem; opacity: 0.75;">Auto-refreshing every 30s &bull; Live view</span>
+            Last Synchronized: {now_str}
         </div>
     </div>
 </body>
@@ -335,7 +382,6 @@ class ErrorReporter:
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
-    <meta http-equiv="refresh" content="30">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Anime Refresher - Attention Required</title>
     <style>
