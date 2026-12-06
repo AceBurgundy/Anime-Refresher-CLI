@@ -219,6 +219,10 @@ async def _async_pipeline(
     if not stream_events:
         logger.info(f"Found {len(local_folders)} active local anime series directories.")
 
+    # Purge stale unresolved errors for folders that have been renamed or deleted locally
+    active_folder_names: Set[str] = {folder_item.name for folder_item in local_folders}
+    db_manager.cleanup_stale_unresolved_errors(active_folder_names)
+
     # Initialize components
     ai_helper: AIHelper = AIHelper()
     downloader: ResilientDownloader = ResilientDownloader(temp_dir=TEMP_DIR)
@@ -262,9 +266,16 @@ async def _async_pipeline(
             cached_site_title: Optional[str] = cached.get("site_title") if cached else None
             series_id: Optional[int] = cached.get("id") if cached else None
 
+            # Auto-invalidate stale cached_site_title if it violates season/act/part compatibility
+            if cached_site_title and not ai_helper.are_seasons_compatible(folder_name, cached_site_title):
+                logger.warning(
+                    f"Ignoring stale season-mismatched cache for '{folder_name}' (was '{cached_site_title}'). Re-resolving fresh..."
+                )
+                cached_site_title = None
+
             # Inter-series pacing jitter to avoid triggering provider search rate limits
             if series_index > 1:
-                await scraper.jitter(0.8, 1.5)
+                await scraper.jitter(1.8, 3.2)
 
             # 2. Dynamic Live Resolution: Always resolve fresh session from active mirror
             if not stream_events:
@@ -291,21 +302,35 @@ async def _async_pipeline(
 
             if not candidates:
                 if search_timed_out:
+                    err_msg: str = f"Search request for '{search_query}' timed out during mirror rotation / challenge clearance. Will retry automatically on next run."
                     error_reporter.add_generic_error(
                         folder_name=folder_name,
                         error_type="search_timeout",
-                        message=f"Search request for '{search_query}' timed out during mirror rotation / challenge clearance. Will retry automatically on next run.",
+                        message=err_msg,
                         suggestion="No action needed. Cloudflare challenge or mirror rate-limits delayed response.",
                         base_url=scraper.active_base_url
                     )
+                    db_manager.upsert_unresolved_error(
+                        folder_name=folder_name,
+                        error_type="search_timeout",
+                        message=err_msg,
+                        details=search_query
+                    )
                     status_note_msg: str = "[!] Search Timed Out (Logged to errors.html)"
                 else:
+                    err_msg = f"Search query '{search_query}' yielded 0 search results on Animepahe."
                     error_reporter.add_title_mismatch_error(
                         folder_name=folder_name,
                         search_query=search_query,
                         closest_candidate="",
                         similarity_score=0.0,
                         base_url=scraper.active_base_url
+                    )
+                    db_manager.upsert_unresolved_error(
+                        folder_name=folder_name,
+                        error_type="not_found",
+                        message=err_msg,
+                        details=""
                     )
                     status_note_msg: str = "[!] No search results found (Logged to errors.html)"
 
@@ -322,8 +347,9 @@ async def _async_pipeline(
                 continue
 
             best_candidate: Optional[Dict[str, Any]] = None
-            # If cached_site_title is known, look for exact or close title match among candidates
-            if cached_site_title:
+            resolved_aliases: List[str] = list(getattr(scraper, "last_resolved_aliases", []) or [])
+            # If cached_site_title is known and season-compatible, look for exact match among candidates
+            if cached_site_title and ai_helper.are_seasons_compatible(folder_name, cached_site_title):
                 clean_target: str = cached_site_title.strip().lower()
                 for cand in candidates:
                     if cand.get("title", "").strip().lower() == clean_target:
@@ -334,16 +360,27 @@ async def _async_pipeline(
                 best_candidate, best_score, closest_candidate, closest_score = ai_helper.rank_and_score_candidates(
                     folder_title=folder_name,
                     candidates=candidates,
-                    threshold=0.75
+                    threshold=0.75,
+                    aliases=resolved_aliases,
                 )
                 if not best_candidate:
                     closest_title: str = closest_candidate.get("title", "") if closest_candidate else "None"
+                    mismatch_msg: str = (
+                        f"Search for '{folder_name}' returned '{closest_title}' as closest result "
+                        f"(Match Confidence: {int(closest_score * 100)}%), which did not meet matching threshold."
+                    )
                     error_reporter.add_title_mismatch_error(
                         folder_name=folder_name,
                         search_query=folder_name,
                         closest_candidate=closest_title,
                         similarity_score=closest_score,
                         base_url=scraper.active_base_url
+                    )
+                    db_manager.upsert_unresolved_error(
+                        folder_name=folder_name,
+                        error_type="title_mismatch",
+                        message=mismatch_msg,
+                        details=closest_title
                     )
                     _render_series_box(
                         index=series_index,
@@ -406,7 +443,13 @@ async def _async_pipeline(
                         logger.info(f"Retrying series resolution for '{folder_name}' on rotated mirror: {scraper.active_base_url}")
                         rot_candidates: List[Dict[str, Any]] = await asyncio_wait_for(scraper.search_anime_title(site_title or folder_name), timeout=25.0)
                         if rot_candidates:
-                            rot_best, _, _, _ = ai_helper.rank_and_score_candidates(folder_title=folder_name, candidates=rot_candidates, threshold=0.70)
+                            rot_aliases: List[str] = list(getattr(scraper, "last_resolved_aliases", []) or [])
+                            rot_best, _, _, _ = ai_helper.rank_and_score_candidates(
+                                folder_title=folder_name,
+                                candidates=rot_candidates,
+                                threshold=0.70,
+                                aliases=rot_aliases,
+                            )
                             if rot_best and rot_best.get("session"):
                                 live_session = str(rot_best.get("session")).strip()
                         play_url_target = f"{scraper.active_base_url}/play/{live_session}"
@@ -420,21 +463,31 @@ async def _async_pipeline(
             if fetch_error:
                 missing_episodes: List[int] = []
                 status_note: str = "[!] Catalog Fetch Failed (Logged to errors.html)"
+                catalog_err_msg: str = f"Failed to retrieve episode release catalog for '{folder_name}' from {play_url_target}"
                 error_reporter.add_generic_error(
                     folder_name=folder_name,
                     error_type="catalog_fetch_error",
-                    message=f"Failed to retrieve episode release catalog for '{folder_name}' from {play_url_target}",
+                    message=catalog_err_msg,
                     suggestion="Verify network/mirror connection or Cloudflare clearance on Animepahe.",
                     base_url=scraper.active_base_url
+                )
+                db_manager.upsert_unresolved_error(
+                    folder_name=folder_name,
+                    error_type="catalog_fetch_error",
+                    message=catalog_err_msg,
+                    details=play_url_target
                 )
             elif not catalog_episodes:
                 consecutive_catalog_failures: int = 0
                 missing_episodes: List[int] = []
                 status_note: str = "[OK] 0 Available Episodes (Upcoming / None Released)"
+                db_manager.clear_unresolved_error(folder_name)
             else:
                 consecutive_catalog_failures: int = 0
                 missing_episodes: List[int] = [episode_key for episode_key in sorted(catalog_episodes.keys()) if episode_key not in existing_episodes]
                 status_note: str = "[OK] Fully Synchronized" if not missing_episodes else f"Queued {len(missing_episodes)} missing episode(s)"
+                if not missing_episodes:
+                    db_manager.clear_unresolved_error(folder_name)
 
             if not stream_events:
                 _render_series_box(
@@ -450,6 +503,7 @@ async def _async_pipeline(
 
             # 4. Download Missing Episodes for This Series
             if start_automation and missing_episodes:
+                series_had_download_failure: bool = False
                 for episode_number in missing_episodes:
                     if maximum_downloads is not None and total_downloads_completed >= maximum_downloads:
                         break
@@ -592,18 +646,34 @@ async def _async_pipeline(
                                 logger.debug("Performing proactive browser page reset for resource hygiene...")
                                 await scraper._reset_page()
                         else:
+                            move_err: str = f"Failed to move episode {episode_number} into folder under SafetyGuard validation."
                             error_reporter.add_generic_error(
                                 folder_name=folder_name,
                                 error_type="move_failed",
-                                message=f"Failed to move episode {episode_number} into folder under SafetyGuard validation."
+                                message=move_err
                             )
+                            db_manager.upsert_unresolved_error(
+                                folder_name=folder_name,
+                                error_type="move_failed",
+                                message=move_err,
+                                details=f"Episode {episode_number}"
+                            )
+                            series_had_download_failure = True
                     else:
                         consecutive_download_failures += 1
+                        dl_err: str = f"Failed to download episode {episode_number}: {download_error or 'Stream resolution failed'}"
                         error_reporter.add_generic_error(
                             folder_name=folder_name,
                             error_type="download_failed",
-                            message=f"Failed to download episode {episode_number}: {download_error or 'Stream resolution failed'}"
+                            message=dl_err
                         )
+                        db_manager.upsert_unresolved_error(
+                            folder_name=folder_name,
+                            error_type="download_failed",
+                            message=dl_err,
+                            details=f"Episode {episode_number}"
+                        )
+                        series_had_download_failure = True
                         print(f"   ✗ Download failed for Ep {episode_number}: {download_error or 'Stream resolution failed'}")
 
                         # If 2 or more consecutive episodes fail, trigger safety cooldown, session reset, and mirror rotation
@@ -624,7 +694,14 @@ async def _async_pipeline(
                     if REQUEST_DELAY_SECONDS > 0:
                         await asyncio_sleep(REQUEST_DELAY_SECONDS)
 
+                if not series_had_download_failure:
+                    db_manager.clear_unresolved_error(folder_name)
+
             await scraper.jitter(0.5, 1.0)
+
+    # Synchronize cumulative unresolved errors from SQLite to error_reporter
+    unresolved_db_errors: List[Dict[str, Any]] = db_manager.get_unresolved_errors()
+    error_reporter.sync_unresolved_errors(unresolved_db_errors, base_url=scraper.active_base_url)
 
     # Render interactive errors.html report
     error_reporter.write_html_report(ERRORS_HTML_PATH)
